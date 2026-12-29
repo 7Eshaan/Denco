@@ -32,16 +32,6 @@ func NewID() ID {
 
 func (id ID) String() string { return hex.EncodeToString(id[:]) }
 
-// distance is the XOR metric; comparing distances byte-wise compares them
-// as 160-bit numbers.
-func distance(a, b ID) ID {
-	var d ID
-	for i := range d {
-		d[i] = a[i] ^ b[i]
-	}
-	return d
-}
-
 // closer reports whether a is closer to target than b.
 func closer(target, a, b ID) bool {
 	for i := range target {

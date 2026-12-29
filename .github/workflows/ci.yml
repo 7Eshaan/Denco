@@ -1,65 +1,266 @@
-# Tests every push to main and every pull request on Linux, macOS and
-# Windows. Releases are built by release.yml.
+# Fast, parallel CI for every push to main, every PR, manual dispatches,
+# and a weekly scheduled health check (catches new Go releases, stdlib CVEs,
+# and runs deeper fuzzing). Releases are handled by release.yml.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly Monday 06:00 UTC: catches upstream Go releases and stdlib CVEs.
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
 
-# A newer push to the same branch cancels the run still going.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  STATICCHECK_VERSION: "2026.2.2"
+  GOVULNCHECK_VERSION: "v1.11.0"
 
 jobs:
-  test:
-    name: test (${{ matrix.os }})
-    strategy:
-      fail-fast: false # one OS failing shouldn't hide the others' results
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
-        with:
-          go-version: stable
-      - run: go build ./...
-      - run: go vet ./...
-      - run: go test -race ./...
-
-  checks:
-    name: format, minimum Go, cross-compile
+  lint:
+    name: lint & security
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
+          cache: false
+      - name: Locate Go paths
+        id: go-env
+        run: |
+          printf 'gocache=%s\n' "$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          printf 'gobin=%s/bin\n' "$(go env GOPATH)" >> "$GITHUB_OUTPUT"
+      - name: Cache lint tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gobin }}
+          key: go-tools-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ env.STATICCHECK_VERSION }}-${{ env.GOVULNCHECK_VERSION }}
+      - name: Cache Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: go-lint-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'internal/**/*.go', 'cmd/**/*.go') }}
+          restore-keys: |
+            go-lint-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
       - name: gofmt
         run: |
           unformatted=$(gofmt -l .)
           if [ -n "$unformatted" ]; then
-            echo "Not formatted (run gofmt -w):"; echo "$unformatted"; exit 1
+            echo "Not formatted (run gofmt -w .):"
+            echo "$unformatted"
+            exit 1
           fi
-      - name: cross-compile
-        env:
-          CGO_ENABLED: "0"
+      - name: zero external dependencies
         run: |
-          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
-            echo "== $target"
-            GOOS=${target%/*} GOARCH=${target#*/} go build ./...
+          if [ -f go.sum ]; then
+            echo "go.sum must not exist (Denco has zero third-party dependencies)"
+            exit 1
+          fi
+          mods=$(go list -m all)
+          if [ "$mods" != "github.com/7Eshaan/Denco" ]; then
+            echo "Unexpected module dependencies:"
+            echo "$mods"
+            exit 1
+          fi
+          go mod tidy -diff
+      - name: shellcheck
+        run: |
+          shellcheck -s sh scripts/install.sh scripts/brew-formula.sh
+          shellcheck scripts/release-build.sh
+      - name: go vet
+        run: go vet ./...
+      - name: install staticcheck & govulncheck
+        run: |
+          export PATH="${{ steps.go-env.outputs.gobin }}:$PATH"
+          if ! command -v staticcheck >/dev/null 2>&1; then
+            go install "honnef.co/go/tools/cmd/staticcheck@${STATICCHECK_VERSION}"
+          fi
+          if ! command -v govulncheck >/dev/null 2>&1; then
+            go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          fi
+      - name: staticcheck
+        run: |
+          "${{ steps.go-env.outputs.gobin }}/staticcheck" ./...
+      - name: govulncheck
+        run: |
+          "${{ steps.go-env.outputs.gobin }}/govulncheck" ./...
+
+  cross-compile:
+    name: cross-compile & bench smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Locate Go cache
+        id: go-env
+        run: echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+      - name: Cache cross-compile stdlib & build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: go-xbuild-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod') }}
+          restore-keys: |
+            go-xbuild-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+      - name: cross-compile (parallel, CGO_ENABLED=0, incl. 32-bit)
+        run: |
+          set -euo pipefail
+          targets=(
+            linux/amd64
+            linux/arm64
+            linux/386
+            darwin/amd64
+            darwin/arm64
+            windows/amd64
+            windows/arm64
+          )
+          pids=()
+          for target in "${targets[@]}"; do
+            (
+              echo "== $target"
+              CGO_ENABLED=0 GOOS="${target%/*}" GOARCH="${target#*/}" go build ./...
+            ) &
+            pids+=("$!")
           done
-      # go.mod promises Go 1.23 works: build and test with exactly that.
-      - uses: actions/setup-go@v6
+          failed=0
+          for pid in "${pids[@]}"; do
+            if ! wait "$pid"; then
+              failed=1
+            fi
+          done
+          exit "$failed"
+      - name: benchmark smoke test
+        run: go test -run='^$' -bench=. -benchtime=1x -timeout 2m ./...
+
+  min-go:
+    name: minimum Go (go.mod)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: build and test with the go.mod version
+          cache: false
+      - name: Locate Go cache
+        id: go-env
+        run: echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+      - name: Cache Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: go-min-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'internal/**/*.go', 'cmd/**/*.go') }}
+          restore-keys: |
+            go-min-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+      - name: test with minimum Go version
         run: |
           go version
-          go build ./...
-          go test ./...
+          go test -timeout 5m ./...
+
+  test:
+    name: test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Locate Go cache
+        id: go-env
+        shell: bash
+        run: printf 'gocache=%s\n' "$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+      - name: Cache Go race build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: go-race-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'internal/**/*.go', 'cmd/**/*.go') }}
+          restore-keys: |
+            go-race-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
+      - name: vet
+        run: go vet ./...
+      - name: test (-race)
+        run: go test -race -count=1 -timeout 5m ./...
+
+  stress:
+    name: race stress
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Locate Go cache
+        id: go-env
+        run: echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+      - name: Restore Go race build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: go-stress-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'internal/**/*.go') }}
+          restore-keys: |
+            go-race-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
+            go-stress-${{ runner.os }}-${{ runner.arch }}-${{ steps.go.outputs.go-version }}-
+      - name: multi-CPU concurrency stress
+        run: |
+          go test -race -count=3 -cpu=1,2,8 -timeout 6m \
+            ./internal/peer ./internal/utp ./internal/storage ./internal/udpmux ./internal/ratelimit
+          go test -race -count=2 -cpu=1,4 -timeout 6m ./internal/torrent
+
+  fuzz:
+    name: fuzz parsers
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Locate Go cache
+        id: go-env
+        run: echo "gocache=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+      - name: Cache Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: go-fuzz-${{ runner.os }}-${{ steps.go.outputs.go-version }}-${{ hashFiles('go.mod', 'internal/**/*.go') }}
+          restore-keys: |
+            go-fuzz-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+            go-lint-${{ runner.os }}-${{ steps.go.outputs.go-version }}-
+      - name: fuzz untrusted parsers
+        env:
+          FUZZTIME: ${{ github.event_name == 'schedule' && '15s' || '3s' }}
+        run: |
+          set -euo pipefail
+          go test -run='^$' -fuzz='^FuzzDecode$' -fuzztime="$FUZZTIME" ./internal/bencode
+          go test -run='^$' -fuzz='^FuzzParse$' -fuzztime="$FUZZTIME" ./internal/utp
+          go test -run='^$' -fuzz='^FuzzWireParsers$' -fuzztime="$FUZZTIME" ./internal/peer
+          go test -run='^$' -fuzz='^FuzzParse$' -fuzztime="$FUZZTIME" ./internal/metainfo
+          go test -run='^$' -fuzz='^FuzzParse$' -fuzztime="$FUZZTIME" ./internal/magnet
+          go test -run='^$' -fuzz='^FuzzDecode$' -fuzztime="$FUZZTIME" ./internal/dht

@@ -1,0 +1,9 @@
+# Keep SHA-pinned GitHub Actions up to date automatically.
+# Go modules are intentionally omitted: Denco has zero external dependencies.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"

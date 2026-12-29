@@ -214,11 +214,10 @@ func testServer(t *testing.T, cfg Config) *Server {
 }
 
 type rawClient struct {
-	t    *testing.T
-	c    *net.UDPConn
-	id   ID
-	to   netip.AddrPort
-	seen int
+	t  *testing.T
+	c  *net.UDPConn
+	id ID
+	to netip.AddrPort
 }
 
 func newRawClient(t *testing.T, to netip.AddrPort) *rawClient {

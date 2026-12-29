@@ -42,6 +42,7 @@ func startUTPNode(t *testing.T, mi *metainfo.MetaInfo, dir string, have *bitfiel
 // Two nodes connect over uTP (tried first) and transfer the torrent; both
 // see the peer as uTP, encrypted too.
 func TestUTPTransfer(t *testing.T) {
+	t.Parallel()
 	f := makeTorrent(t, pl*2, 300_000, 77)
 	seedDir := t.TempDir()
 	seedCfg := encConfig(peer.EncryptionPrefer)
@@ -69,6 +70,7 @@ func TestUTPTransfer(t *testing.T) {
 // A TCP-only peer: one uTP attempt (three SYNs), then TCP, and later
 // reconnects go straight to TCP (D64).
 func TestTCPOnlyPeerRemembered(t *testing.T) {
+	t.Parallel()
 	f := makeTorrent(t, pl, 6*pl)
 	sd := newSeeder(t, f, seederOpts{dropAfter: 2}) // reconnects several times
 	// Something on the seeder's UDP port number, counting SYNs.
@@ -98,6 +100,7 @@ func TestTCPOnlyPeerRemembered(t *testing.T) {
 	leech.waitComplete(t, 20*time.Second)
 	checkOnDisk(t, f, leech.dir)
 	leech.stopAndWait(t)
+	udp.Close() // leecher has stopped; no need to wait for the 3s read deadline
 	if !leech.s.swarm.get(sd.addr).tcpOnly {
 		t.Fatal("the TCP-only peer isn't remembered")
 	}

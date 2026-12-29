@@ -268,7 +268,12 @@ func TestUploadRejectsBadRequests(t *testing.T) {
 
 func TestCancelledRequestNotSent(t *testing.T) {
 	f := makeTorrent(t, pl, pl*40)
-	seed := seedNode(t, f, testConfig())
+	cfg := testConfig()
+	// Hold uploads to ~2 blocks/s while queuing requests and cancels so fast
+	// CPUs don't finish serving odd blocks before the Cancel messages arrive,
+	// then lift the cap once everything is queued.
+	cfg.UploadLimiter = ratelimit.New(2 * pl)
+	seed := seedNode(t, f, cfg)
 	l := dialRaw(t, seed.ln.Addr(), f.mi)
 	l.c.Send(peer.Interested())
 	l.next(peer.MsgUnchoke)
@@ -280,6 +285,10 @@ func TestCancelledRequestNotSent(t *testing.T) {
 			l.c.Send(peer.Cancel(b))
 		}
 	}
+	// Brief pause lets the cancel frames reach the seed's loop before lifting
+	// the upload cap, keeping the cancel check deterministic on fast runners.
+	time.Sleep(50 * time.Millisecond)
+	cfg.UploadLimiter.SetRate(0)
 	// Collect until 300ms pass with nothing new.
 	got := map[uint32]bool{}
 	for {
@@ -379,11 +388,9 @@ func TestChokerLimitsSlots(t *testing.T) {
 	cfg := testConfig()
 	cfg.UploadSlots = 1 // 1 regular + 1 optimistic = 2 unchoked at most
 	seed := seedNode(t, f, cfg)
-	var ls []*rawLeecher
 	for i := 0; i < 4; i++ {
 		l := dialRaw(t, seed.ln.Addr(), f.mi)
 		l.c.Send(peer.Interested())
-		ls = append(ls, l)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {

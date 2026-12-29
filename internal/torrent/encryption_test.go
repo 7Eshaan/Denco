@@ -19,6 +19,7 @@ func encConfig(e peer.Encryption) Config {
 // Two Denco nodes, one preferring and one requiring encryption, transfer a
 // torrent over an encrypted connection (D63), and both count it.
 func TestEncryptedTransfer(t *testing.T) {
+	t.Parallel()
 	f := makeTorrent(t, pl*2, 300_000, 77)
 	seedDir := t.TempDir()
 	seedCfg := encConfig(peer.EncryptionRequire)

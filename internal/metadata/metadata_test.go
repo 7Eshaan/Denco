@@ -181,13 +181,13 @@ func testConfig() Config {
 	}
 }
 
-func fetch(t *testing.T, hash metainfo.Hash, tiers [][]string, peers []netip.AddrPort, timeout time.Duration) ([]byte, error, *Fetcher) {
+func fetch(t *testing.T, hash metainfo.Hash, tiers [][]string, peers []netip.AddrPort, timeout time.Duration) ([]byte, *Fetcher, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	f := NewFetcher(hash, tiers, peers, testConfig())
 	data, err := f.Run(ctx)
-	return data, err, f
+	return data, f, err
 }
 
 func TestFetchFromPeers(t *testing.T) {
@@ -206,7 +206,7 @@ func TestFetchFromPeers(t *testing.T) {
 		fakePeer(t, hash, good),
 		netip.MustParseAddrPort("127.0.0.1:1"), // nothing listening
 	}
-	got, err, f := fetch(t, hash, nil, peers, 10*time.Second)
+	got, f, err := fetch(t, hash, nil, peers, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,7 +237,7 @@ func TestFetchFindsPeersThroughTracker(t *testing.T) {
 		w.Write(body)
 	}))
 	defer srv.Close()
-	got, err, _ := fetch(t, hash, [][]string{{srv.URL}}, nil, 10*time.Second)
+	got, _, err := fetch(t, hash, [][]string{{srv.URL}}, nil, 10*time.Second)
 	if err != nil || !bytes.Equal(got, meta) {
 		t.Fatalf("err = %v", err)
 	}
@@ -249,7 +249,7 @@ func TestFetchFindsPeersThroughTracker(t *testing.T) {
 func TestFetchGivesUpOnlyWhenCancelled(t *testing.T) {
 	_, hash := infoDict(t, "nobody", 10)
 	silent := fakePeer(t, hash, &fakeOpts{noExt: true})
-	_, err, f := fetch(t, hash, nil, []netip.AddrPort{silent}, 300*time.Millisecond)
+	_, f, err := fetch(t, hash, nil, []netip.AddrPort{silent}, 300*time.Millisecond)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v", err)
 	}
@@ -297,20 +297,20 @@ func TestFetchFindsPeersThroughPEX(t *testing.T) {
 	goodAddr := fakePeer(t, hash, good)
 	introducer := fakePeer(t, hash, &fakeOpts{pex: []netip.AddrPort{goodAddr}})
 
-	run := func(pex bool, timeout time.Duration) ([]byte, error, *Fetcher) {
+	run := func(pex bool, timeout time.Duration) ([]byte, *Fetcher, error) {
 		cfg := testConfig()
 		cfg.PEX = pex
 		f := NewFetcher(hash, nil, []netip.AddrPort{introducer}, cfg)
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		data, err := f.Run(ctx)
-		return data, err, f
+		return data, f, err
 	}
 
-	if _, err, _ := run(false, 500*time.Millisecond); err == nil || good.reqCount.Load() != 0 {
+	if _, _, err := run(false, 500*time.Millisecond); err == nil || good.reqCount.Load() != 0 {
 		t.Fatalf("PEX off: err=%v, requests to the PEX peer=%d; want a timeout and none", err, good.reqCount.Load())
 	}
-	got, err, f := run(true, 10*time.Second)
+	got, f, err := run(true, 10*time.Second)
 	if err != nil || !bytes.Equal(got, meta) {
 		t.Fatalf("PEX on: err=%v", err)
 	}

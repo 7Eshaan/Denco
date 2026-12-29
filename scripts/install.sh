@@ -69,6 +69,7 @@ tmp=$(mktemp -d 2>/dev/null || mktemp -d -t denco)
 # Clean up on the way out. Any exit before the end is a failure: after
 # some errors (an unbound variable) macOS's bash 3.2 exits 0 and even $?
 # in this trap is 0, so success is marked explicitly instead.
+# shellcheck disable=SC2034
 done=
 trap 'rm -rf "$tmp"; [ -n "$done" ] || exit 1' EXIT
 trap 'exit 1' INT TERM

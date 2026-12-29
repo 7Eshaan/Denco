@@ -15,6 +15,7 @@ import (
 // and redialed over and over, ~10 copies of every block, 11 of 24 pieces
 // after 30 s.
 func TestLowDownloadLimitDoesNotSnubPeers(t *testing.T) {
+	t.Parallel()
 	f := makeTorrent(t, pl, 24*pl)
 	var seeders []*seeder
 	var addrs []netip.AddrPort
@@ -86,6 +87,7 @@ func TestPacer(t *testing.T) {
 // with no global limit at all, 8 peers sharing a 64 KB/s torrent limit must
 // not be dropped as snubbed, and get no duplicate (endgame) requests.
 func TestTorrentDownloadLimitDoesNotSnubPeers(t *testing.T) {
+	t.Parallel()
 	f := makeTorrent(t, pl, 24*pl)
 	var seeders []*seeder
 	var addrs []netip.AddrPort
