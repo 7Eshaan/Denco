@@ -10,10 +10,38 @@ import (
 // CJK characters and emoji take two, combining marks none), and text from
 // the daemon is cleaned of control characters first.
 
+// spaces is a preallocated run of ASCII spaces used to avoid strings.Repeat
+// heap allocations for typical cell padding.
+const spaces = "                                                                " +
+	"                                                                "
+
+func repeatSpaces(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if n <= len(spaces) {
+		return spaces[:n]
+	}
+	return strings.Repeat(" ", n)
+}
+
+// isPrintableASCII reports whether every byte in s is in [0x20, 0x7e].
+func isPrintableASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // clean replaces control characters with '?'. Torrent names, file paths
 // and error messages come from torrents and peers; an escape sequence in a
 // name must not reach the terminal as a command.
 func clean(s string) string {
+	if isPrintableASCII(s) {
+		return s
+	}
 	// Invalid UTF-8 first: a raw 0x9b byte is a control introducer to
 	// terminals that read 8-bit codes.
 	s = strings.ToValidUTF8(s, "?")
@@ -32,6 +60,9 @@ func isControl(r rune) bool { return r < 0x20 || (r >= 0x7f && r < 0xa0) }
 
 // runeWidth is how many terminal cells r takes.
 func runeWidth(r rune) int {
+	if r >= 0x20 && r < 0x7f {
+		return 1
+	}
 	switch {
 	case isControl(r):
 		return 0
@@ -60,6 +91,9 @@ func isWide(r rune) bool {
 
 // width is the number of cells s takes (s must not contain escape codes).
 func width(s string) int {
+	if isPrintableASCII(s) {
+		return len(s)
+	}
 	n := 0
 	for _, r := range s {
 		n += runeWidth(r)
@@ -67,15 +101,23 @@ func width(s string) int {
 	return n
 }
 
-// truncate shortens s to at most w cells, marking a cut with "…".
-func truncate(s string, w int) string {
+// truncateWidth shortens s to at most w cells, marking a cut with "…", and
+// returns both the resulting string and its terminal cell width.
+func truncateWidth(s string, w int) (string, int) {
 	if w <= 0 {
-		return ""
+		return "", 0
 	}
-	if width(s) <= w {
-		return s
+	if isPrintableASCII(s) {
+		if len(s) <= w {
+			return s, len(s)
+		}
+		return s[:w-1] + "…", w
+	}
+	if sw := width(s); sw <= w {
+		return s, sw
 	}
 	var b strings.Builder
+	b.Grow(len(s))
 	n := 0
 	for _, r := range s {
 		rw := runeWidth(r)
@@ -86,19 +128,31 @@ func truncate(s string, w int) string {
 		n += rw
 	}
 	b.WriteString("…")
-	return b.String()
+	return b.String(), n + 1
+}
+
+// truncate shortens s to at most w cells, marking a cut with "…".
+func truncate(s string, w int) string {
+	t, _ := truncateWidth(s, w)
+	return t
 }
 
 // pad truncates or space-fills s to exactly w cells, left-aligned.
 func pad(s string, w int) string {
-	s = truncate(s, w)
-	return s + strings.Repeat(" ", max(0, w-width(s)))
+	t, tw := truncateWidth(s, w)
+	if tw >= w {
+		return t
+	}
+	return t + repeatSpaces(w-tw)
 }
 
 // padLeft is pad, right-aligned (numbers).
 func padLeft(s string, w int) string {
-	s = truncate(s, w)
-	return strings.Repeat(" ", max(0, w-width(s))) + s
+	t, tw := truncateWidth(s, w)
+	if tw >= w {
+		return t
+	}
+	return repeatSpaces(w-tw) + t
 }
 
 // tail keeps the last w cells of s, marking a cut with "…" at the start
@@ -143,21 +197,39 @@ func (st styler) paint(s string, codes ...string) string {
 	if s == "" || len(codes) == 0 {
 		return s
 	}
-	var keep []string
+	if st.color && len(codes) == 1 {
+		return "\x1b[" + codes[0] + "m" + s + "\x1b[0m"
+	}
+	var b strings.Builder
+	wrote := false
 	for _, c := range codes {
 		if st.color || c == sBold || c == sDim || c == sReverse {
-			keep = append(keep, c)
+			if !wrote {
+				b.Grow(len(s) + 16)
+				b.WriteString("\x1b[")
+				wrote = true
+			} else {
+				b.WriteByte(';')
+			}
+			b.WriteString(c)
 		}
 	}
-	if len(keep) == 0 {
+	if !wrote {
 		return s
 	}
-	return "\x1b[" + strings.Join(keep, ";") + "m" + s + "\x1b[0m"
+	b.WriteByte('m')
+	b.WriteString(s)
+	b.WriteString("\x1b[0m")
+	return b.String()
 }
 
 // stripANSI removes SGR sequences (tests and width checks of painted lines).
 func stripANSI(s string) string {
+	if strings.IndexByte(s, 0x1b) < 0 {
+		return s
+	}
 	var b strings.Builder
+	b.Grow(len(s))
 	for i := 0; i < len(s); i++ {
 		if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '[' {
 			j := i + 2

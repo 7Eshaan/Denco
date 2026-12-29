@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 )
 
 // MessageID identifies a peer wire message. On the wire every message is
@@ -49,6 +50,17 @@ const MaxMessageLen = 2 << 20
 // and many disconnect peers that request more.
 const BlockSize = 16 * 1024
 
+// piecePayloadCap is the pooled buffer size for standard 16 KiB piece payloads
+// (4-byte index + 4-byte begin + 16 KiB block).
+const piecePayloadCap = 8 + BlockSize
+
+var piecePayloadPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, piecePayloadCap)
+		return &b
+	},
+}
+
 // ErrMessageTooLarge is returned by ReadMessage for oversized messages.
 var ErrMessageTooLarge = errors.New("peer: message too large")
 
@@ -59,29 +71,105 @@ var ErrBadPayload = errors.New("peer: bad message payload")
 type Message struct {
 	ID      MessageID
 	Payload []byte
+	poolBuf *[]byte  // non-nil when Payload is backed by piecePayloadPool
+	inline  [12]byte // inline storage for small fixed payloads (have/request/cancel/port)
+}
+
+// Release returns m's pooled payload buffer (if any) for reuse. Safe to call
+// on nil or non-pooled messages, and idempotent. The caller must not access
+// m.Payload after Release.
+func (m *Message) Release() {
+	if m == nil || m.poolBuf == nil {
+		return
+	}
+	bp := m.poolBuf
+	m.poolBuf = nil
+	m.Payload = nil
+	*bp = (*bp)[:cap(*bp)]
+	piecePayloadPool.Put(bp)
 }
 
 // ReadMessage reads one message. It returns (nil, nil) for a keep-alive.
 func ReadMessage(r io.Reader) (*Message, error) {
-	var lenBuf [4]byte
-	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+	return readMessage(r, false)
+}
+
+func readMessage(r io.Reader, poolPieces bool) (*Message, error) {
+	var hdr [5]byte
+	if _, err := io.ReadFull(r, hdr[:4]); err != nil {
 		return nil, err
 	}
-	n := binary.BigEndian.Uint32(lenBuf[:])
+	n := binary.BigEndian.Uint32(hdr[:4])
 	if n == 0 {
 		return nil, nil
 	}
 	if n > MaxMessageLen {
 		return nil, fmt.Errorf("%w: %d bytes", ErrMessageTooLarge, n)
 	}
-	buf := make([]byte, n)
+	if _, err := io.ReadFull(r, hdr[4:5]); err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	id := MessageID(hdr[4])
+	payloadLen := n - 1
+	if payloadLen == 0 {
+		return &Message{ID: id}, nil
+	}
+	if payloadLen <= uint32(len(Message{}.inline)) {
+		m := &Message{ID: id}
+		m.Payload = m.inline[:payloadLen]
+		if _, err := io.ReadFull(r, m.Payload); err != nil {
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		return m, nil
+	}
+	if poolPieces && id == MsgPiece && payloadLen <= piecePayloadCap {
+		bp := piecePayloadPool.Get().(*[]byte)
+		buf := (*bp)[:payloadLen]
+		if _, err := io.ReadFull(r, buf); err != nil {
+			*bp = (*bp)[:cap(*bp)]
+			piecePayloadPool.Put(bp)
+			if errors.Is(err, io.EOF) {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		return &Message{ID: id, Payload: buf, poolBuf: bp}, nil
+	}
+	buf := make([]byte, payloadLen)
 	if _, err := io.ReadFull(r, buf); err != nil {
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
 		return nil, err
 	}
-	return &Message{ID: MessageID(buf[0]), Payload: buf[1:]}, nil
+	return &Message{ID: id, Payload: buf}, nil
+}
+
+// writeMessage writes m directly to w without intermediate allocation or copy.
+func writeMessage(w io.Writer, m *Message) error {
+	if m == nil {
+		var keepAlive [4]byte
+		_, err := w.Write(keepAlive[:])
+		return err
+	}
+	var hdr [5]byte
+	binary.BigEndian.PutUint32(hdr[:4], uint32(1+len(m.Payload)))
+	hdr[4] = byte(m.ID)
+	if _, err := w.Write(hdr[:]); err != nil {
+		return err
+	}
+	if len(m.Payload) > 0 {
+		if _, err := w.Write(m.Payload); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Marshal returns the full wire form, including the length prefix.
@@ -115,9 +203,10 @@ func NotInterested() *Message { return simple(MsgNotInterested) }
 
 // Have announces that we completed piece index.
 func Have(index uint32) *Message {
-	p := make([]byte, 4)
-	binary.BigEndian.PutUint32(p, index)
-	return &Message{ID: MsgHave, Payload: p}
+	m := &Message{ID: MsgHave}
+	binary.BigEndian.PutUint32(m.inline[:4], index)
+	m.Payload = m.inline[:4]
+	return m
 }
 
 // BitfieldMsg sends our full piece set (wire-format bytes).
@@ -131,11 +220,12 @@ type Block struct {
 }
 
 func blockMsg(id MessageID, b Block) *Message {
-	p := make([]byte, 12)
-	binary.BigEndian.PutUint32(p[0:], b.Index)
-	binary.BigEndian.PutUint32(p[4:], b.Begin)
-	binary.BigEndian.PutUint32(p[8:], b.Length)
-	return &Message{ID: id, Payload: p}
+	m := &Message{ID: id}
+	binary.BigEndian.PutUint32(m.inline[0:], b.Index)
+	binary.BigEndian.PutUint32(m.inline[4:], b.Begin)
+	binary.BigEndian.PutUint32(m.inline[8:], b.Length)
+	m.Payload = m.inline[:12]
+	return m
 }
 
 // Request asks the peer for block b.
@@ -153,11 +243,30 @@ func Piece(index, begin uint32, data []byte) *Message {
 	return &Message{ID: MsgPiece, Payload: p}
 }
 
+// NewPooledPiece allocates a piece message backed by the block buffer pool
+// (when length <= BlockSize) and returns the message along with the writable
+// block-data slice m.Payload[8:]. The caller must send m to at most one Conn
+// (whose writer releases the buffer) or call m.Release() if not sent.
+func NewPooledPiece(index, begin, length uint32) (*Message, []byte) {
+	if length <= BlockSize {
+		bp := piecePayloadPool.Get().(*[]byte)
+		p := (*bp)[:8+length]
+		binary.BigEndian.PutUint32(p[0:], index)
+		binary.BigEndian.PutUint32(p[4:], begin)
+		return &Message{ID: MsgPiece, Payload: p, poolBuf: bp}, p[8:]
+	}
+	p := make([]byte, 8+length)
+	binary.BigEndian.PutUint32(p[0:], index)
+	binary.BigEndian.PutUint32(p[4:], begin)
+	return &Message{ID: MsgPiece, Payload: p}, p[8:]
+}
+
 // Port tells the peer our DHT port.
 func Port(port uint16) *Message {
-	p := make([]byte, 2)
-	binary.BigEndian.PutUint16(p, port)
-	return &Message{ID: MsgPort, Payload: p}
+	m := &Message{ID: MsgPort}
+	binary.BigEndian.PutUint16(m.inline[:2], port)
+	m.Payload = m.inline[:2]
+	return m
 }
 
 // Extended sends a BEP 10 extension message; extID 0 is the extension handshake.

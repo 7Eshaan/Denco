@@ -289,7 +289,8 @@ func Receive(nc net.Conn, prefix []byte, find Torrents, choose func(provide uint
 		return nil, infoHash, 0, notMSE(err)
 	}
 	dec.XORKeyStream(hdr[:], hdr[:])
-	if !bytes.Equal(hdr[:vcLen], make([]byte, vcLen)) {
+	var zeroVC [vcLen]byte
+	if !bytes.Equal(hdr[:vcLen], zeroVC[:]) {
 		return nil, infoHash, 0, fmt.Errorf("%w: bad verification constant", ErrNotMSE)
 	}
 	provide := binary.BigEndian.Uint32(hdr[vcLen:])
@@ -392,6 +393,9 @@ func (c *Conn) Read(p []byte) (int, error) {
 	if len(c.pending) > 0 {
 		n := copy(p, c.pending)
 		c.pending = c.pending[n:]
+		if len(c.pending) == 0 {
+			c.pending = nil // release handshake buffer once drained
+		}
 		return n, nil
 	}
 	n, err := c.Conn.Read(p)

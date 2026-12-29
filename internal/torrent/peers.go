@@ -14,9 +14,10 @@ import (
 // peerState is everything the session knows about one connected peer.
 // Owned by the loop goroutine.
 type peerState struct {
-	addr netip.AddrPort
-	conn *peer.Conn
-	has  *bitfield.Bitfield
+	addr   netip.AddrPort
+	client string
+	conn   *peer.Conn
+	has    *bitfield.Bitfield
 
 	peerChoking    bool // they choke us (initially true)
 	amInterested   bool // we told them we're interested
@@ -32,6 +33,7 @@ type peerState struct {
 	// Upload side (upload.go).
 	served   map[peer.Block]bool // their requests we've accepted and not yet sent
 	upOrder  []peer.Block        // served in arrival order (may hold cancelled ones)
+	upHead   int                 // next unread index in upOrder
 	upBusy   bool                // the uploader is reading a block we handed it
 	uploadQ  chan peer.Block     // hands the uploader one block at a time
 	uploaded int64               // payload bytes sent to them
@@ -56,6 +58,7 @@ type peerState struct {
 func (s *Session) addPeer(ctx context.Context, c *peer.Conn) {
 	p := &peerState{
 		addr:        c.Remote,
+		client:      peerid.ClientName(c.Peer.PeerID),
 		conn:        c,
 		has:         bitfield.New(s.info.NumPieces()),
 		peerChoking: true,
@@ -71,7 +74,7 @@ func (s *Session) addPeer(ctx context.Context, c *peer.Conn) {
 	if c.Outgoing {
 		s.swarm.connected(p.addr)
 	}
-	s.log.Debug("peer connected", "peer", p.addr, "client", peerid.ClientName(c.Peer.PeerID))
+	s.log.Debug("peer connected", "peer", p.addr, "client", p.client)
 
 	// Our bitfield must be the first message after the handshake.
 	if have := s.m.Have(); have.Count() > 0 {
@@ -87,6 +90,7 @@ func (s *Session) addPeer(ctx context.Context, c *peer.Conn) {
 			select {
 			case s.events <- msgEvent{p, m}:
 			case <-ctx.Done():
+				m.Release()
 				return
 			}
 		}
@@ -197,6 +201,7 @@ func (s *Session) onMessage(p *peerState, m *peer.Message) {
 }
 
 func (s *Session) onPiece(p *peerState, m *peer.Message) {
+	defer m.Release()
 	index, begin, data, err := peer.ParsePiece(m)
 	if err != nil {
 		s.drop(p, "bad piece message")

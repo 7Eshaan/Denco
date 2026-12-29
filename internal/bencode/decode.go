@@ -12,9 +12,10 @@
 package bencode
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
-	"strconv"
+	"math"
 )
 
 // maxDepth bounds list/dict nesting so hostile input can't exhaust the stack.
@@ -64,12 +65,15 @@ func DictSpans(data []byte) (map[string][]byte, error) {
 		if d.eof() {
 			return nil, syntaxErr(d.pos, "unterminated dictionary")
 		}
+		if c := d.peek(); c < '0' || c > '9' {
+			return nil, syntaxErr(d.pos, "dictionary key must be a string")
+		}
 		key, err := d.str()
 		if err != nil {
 			return nil, err
 		}
 		start := d.pos
-		if _, err := d.value(1); err != nil {
+		if err := d.skip(1); err != nil {
 			return nil, err
 		}
 		spans[key] = data[start:d.pos]
@@ -116,6 +120,58 @@ func (d *decoder) value(depth int) (any, error) {
 	}
 }
 
+// skip validates and advances past one bencoded value without allocating
+// decoded Go containers or strings.
+func (d *decoder) skip(depth int) error {
+	if depth > maxDepth {
+		return syntaxErr(d.pos, "nesting too deep")
+	}
+	switch c := d.peek(); {
+	case c == 'i':
+		_, err := d.integer()
+		return err
+	case c >= '0' && c <= '9':
+		_, _, err := d.strSpan()
+		return err
+	case c == 'l':
+		start := d.pos
+		d.pos++ // 'l'
+		for d.peek() != 'e' {
+			if d.eof() {
+				return syntaxErr(start, "unterminated list")
+			}
+			if err := d.skip(depth + 1); err != nil {
+				return err
+			}
+		}
+		d.pos++ // 'e'
+		return nil
+	case c == 'd':
+		start := d.pos
+		d.pos++ // 'd'
+		for d.peek() != 'e' {
+			if d.eof() {
+				return syntaxErr(start, "unterminated dictionary")
+			}
+			if k := d.peek(); k < '0' || k > '9' {
+				return syntaxErr(d.pos, "dictionary key must be a string")
+			}
+			if _, _, err := d.strSpan(); err != nil {
+				return err
+			}
+			if err := d.skip(depth + 1); err != nil {
+				return err
+			}
+		}
+		d.pos++ // 'e'
+		return nil
+	case d.eof():
+		return syntaxErr(d.pos, "unexpected end of input")
+	default:
+		return syntaxErr(d.pos, fmt.Sprintf("unexpected byte %q", c))
+	}
+}
+
 // integer parses i<digits>e. Leading zeros and "-0" are invalid per BEP 3.
 func (d *decoder) integer() (int64, error) {
 	start := d.pos
@@ -124,61 +180,89 @@ func (d *decoder) integer() (int64, error) {
 	if end < 0 {
 		return 0, syntaxErr(start, "unterminated integer")
 	}
-	digits := string(d.data[d.pos:end])
-	if !validIntText(digits) {
-		return 0, syntaxErr(start, fmt.Sprintf("invalid integer %q", digits))
+	raw := d.data[d.pos:end]
+	if len(raw) == 0 {
+		return 0, syntaxErr(start, `invalid integer ""`)
 	}
-	n, err := strconv.ParseInt(digits, 10, 64)
-	if err != nil {
-		return 0, syntaxErr(start, "integer out of range")
-	}
-	d.pos = end + 1
-	return n, nil
-}
-
-func validIntText(s string) bool {
-	if s == "" || s == "-" {
-		return false
-	}
-	body := s
-	if s[0] == '-' {
-		body = s[1:]
-		if body == "0" {
-			return false // "-0"
+	neg := false
+	body := raw
+	if raw[0] == '-' {
+		neg = true
+		body = raw[1:]
+		if len(body) == 0 || (len(body) == 1 && body[0] == '0') {
+			return 0, syntaxErr(start, fmt.Sprintf("invalid integer %q", raw))
 		}
 	}
 	if len(body) > 1 && body[0] == '0' {
-		return false // leading zero
+		return 0, syntaxErr(start, fmt.Sprintf("invalid integer %q", raw))
 	}
-	for i := 0; i < len(body); i++ {
-		if body[i] < '0' || body[i] > '9' {
-			return false
+	var limit uint64 = math.MaxInt64
+	if neg {
+		limit = math.MaxInt64 + 1
+	}
+	var u uint64
+	overflow := false
+	for _, b := range body {
+		if b < '0' || b > '9' {
+			return 0, syntaxErr(start, fmt.Sprintf("invalid integer %q", raw))
+		}
+		digit := uint64(b - '0')
+		if u > (limit-digit)/10 {
+			overflow = true
+		} else {
+			u = u*10 + digit
 		}
 	}
-	return true
+	if overflow {
+		return 0, syntaxErr(start, "integer out of range")
+	}
+	d.pos = end + 1
+	if neg {
+		if u == math.MaxInt64+1 {
+			return math.MinInt64, nil
+		}
+		return -int64(u), nil
+	}
+	return int64(u), nil
+}
+
+// strSpan parses <length>:<bytes> and returns [begin, end) into d.data.
+func (d *decoder) strSpan() (begin, end int, err error) {
+	start := d.pos
+	colon := d.indexFrom(':')
+	if colon < 0 {
+		return 0, 0, syntaxErr(start, "string length without ':'")
+	}
+	raw := d.data[d.pos:colon]
+	if len(raw) == 0 || (len(raw) > 1 && raw[0] == '0') {
+		return 0, 0, syntaxErr(start, fmt.Sprintf("invalid string length %q", raw))
+	}
+	var n uint64
+	for _, b := range raw {
+		if b < '0' || b > '9' {
+			return 0, 0, syntaxErr(start, fmt.Sprintf("invalid string length %q", raw))
+		}
+		digit := uint64(b - '0')
+		if n > (math.MaxInt64-digit)/10 {
+			return 0, 0, syntaxErr(start, fmt.Sprintf("invalid string length %q", raw))
+		}
+		n = n*10 + digit
+	}
+	begin = colon + 1
+	if n > uint64(len(d.data)-begin) {
+		return 0, 0, syntaxErr(start, "string length exceeds input")
+	}
+	end = begin + int(n)
+	d.pos = end
+	return begin, end, nil
 }
 
 // str parses <length>:<bytes>.
 func (d *decoder) str() (string, error) {
-	start := d.pos
-	colon := d.indexFrom(':')
-	if colon < 0 {
-		return "", syntaxErr(start, "string length without ':'")
-	}
-	lenText := string(d.data[d.pos:colon])
-	if lenText == "" || (len(lenText) > 1 && lenText[0] == '0') {
-		return "", syntaxErr(start, fmt.Sprintf("invalid string length %q", lenText))
-	}
-	n, err := strconv.ParseUint(lenText, 10, 63)
+	begin, end, err := d.strSpan()
 	if err != nil {
-		return "", syntaxErr(start, fmt.Sprintf("invalid string length %q", lenText))
+		return "", err
 	}
-	begin := colon + 1
-	if n > uint64(len(d.data)-begin) {
-		return "", syntaxErr(start, "string length exceeds input")
-	}
-	end := begin + int(n)
-	d.pos = end
 	return string(d.data[begin:end]), nil
 }
 
@@ -227,12 +311,11 @@ func (d *decoder) dict(depth int) (map[string]any, error) {
 
 // indexFrom returns the absolute index of b at or after d.pos, or -1.
 func (d *decoder) indexFrom(b byte) int {
-	for i := d.pos; i < len(d.data); i++ {
-		if d.data[i] == b {
-			return i
-		}
+	i := bytes.IndexByte(d.data[d.pos:], b)
+	if i < 0 {
+		return -1
 	}
-	return -1
+	return d.pos + i
 }
 
 func syntaxErr(pos int, msg string) error {

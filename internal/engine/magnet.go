@@ -136,6 +136,7 @@ func (e *Engine) fetchMetadata(ctx context.Context, t *entry, state resume.State
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	t.mi, t.layout = mi, layout
+	t.invalidateSkipCacheLocked()
 	t.have = bitfield.New(mi.Info.NumPieces())
 	t.state.Name = mi.Info.Name
 	t.state.DownloadDir = layout.Root

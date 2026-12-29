@@ -83,12 +83,13 @@ type Server struct {
 	log   *slog.Logger
 	conn  PacketConn
 	id    ID
+	idStr string // string(id[:]), precomputed once
 	table *table
 	tok   *tokens
 	store *peerStore
 
 	mu      sync.Mutex
-	pending map[string]*pendingQuery // by transaction ID
+	pending map[uint16]*pendingQuery // by 2-byte big-endian transaction ID
 	nextTID uint16
 	routers map[netip.AddrPort]bool // resolved bootstrap addresses: never in the table
 	filled  [160]time.Time          // last targeted lookup per bucket (fillBuckets)
@@ -162,9 +163,9 @@ func Open(cfg Config) (*Server, error) {
 	st := loadState(cfg.StateFile, log)
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg: cfg, v6: cfg.IPv6, log: log.With("component", "dht", "family", family(cfg.IPv6)), conn: conn, id: st.id,
+		cfg: cfg, v6: cfg.IPv6, log: log.With("component", "dht", "family", family(cfg.IPv6)), conn: conn, id: st.id, idStr: string(st.id[:]),
 		table: newTable(st.id), tok: newTokens(time.Now), store: newPeerStore(),
-		pending: map[string]*pendingQuery{}, routers: map[netip.AddrPort]bool{},
+		pending: map[uint16]*pendingQuery{}, routers: map[netip.AddrPort]bool{},
 		verifySem: make(chan struct{}, 16),
 		ctx:       ctx, cancel: cancel,
 	}
@@ -230,30 +231,32 @@ func (s *Server) AddNode(addr netip.AddrPort) {
 // query sends one query and waits for the answer. A response updates the
 // routing table; a timeout counts against the node.
 func (s *Server) query(ctx context.Context, addr netip.AddrPort, method string, args map[string]any) (msg, error) {
-	args["id"] = string(s.id[:])
+	args["id"] = s.idStr
 	s.mu.Lock()
 	if s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return msg{}, ErrClosed
 	}
-	var tid string
+	var tidNum uint16
 	for { // two bytes, as most clients use; skip any still in flight
 		s.nextTID++
-		tid = string(binary.BigEndian.AppendUint16(nil, s.nextTID))
-		if s.pending[tid] == nil {
+		tidNum = s.nextTID
+		if s.pending[tidNum] == nil {
 			break
 		}
 	}
 	p := &pendingQuery{addr: addr, ch: make(chan msg, 1)}
-	s.pending[tid] = p
+	s.pending[tidNum] = p
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
-		delete(s.pending, tid)
+		delete(s.pending, tidNum)
 		s.mu.Unlock()
 	}()
 
-	if _, err := s.conn.WriteToUDPAddrPort(encodeQuery(tid, method, args), addr); err != nil {
+	var tidBuf [2]byte
+	binary.BigEndian.PutUint16(tidBuf[:], tidNum)
+	if _, err := s.conn.WriteToUDPAddrPort(encodeQuery(string(tidBuf[:]), method, args), addr); err != nil {
 		return msg{}, fmt.Errorf("dht: sending to %s: %w", addr, err)
 	}
 	t := time.NewTimer(s.cfg.QueryTimeout)
@@ -342,13 +345,16 @@ func (s *Server) readLoop() {
 				s.answer(m, from)
 			}
 		default:
-			s.mu.Lock()
-			p := s.pending[m.tid]
-			s.mu.Unlock()
-			if p != nil && p.addr == from { // the right tid from the right node
-				select {
-				case p.ch <- m:
-				default:
+			if len(m.tid) == 2 {
+				tidNum := uint16(m.tid[0])<<8 | uint16(m.tid[1])
+				s.mu.Lock()
+				p := s.pending[tidNum]
+				s.mu.Unlock()
+				if p != nil && p.addr == from { // the right tid from the right node
+					select {
+					case p.ch <- m:
+					default:
+					}
 				}
 			}
 		}
@@ -367,7 +373,7 @@ func (s *Server) allowQuery() bool {
 // answer handles a query from another node.
 func (s *Server) answer(m msg, from netip.AddrPort) {
 	reply := func(r map[string]any) {
-		r["id"] = string(s.id[:])
+		r["id"] = s.idStr
 		s.conn.WriteToUDPAddrPort(encodeResponse(m.tid, r), from)
 	}
 	fail := func(code int, text string) {

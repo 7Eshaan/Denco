@@ -139,6 +139,7 @@ func parseFiles(d map[string]any, info *Info) error {
 			return invalid("too many files (%d)", len(files))
 		}
 		info.MultiFile = true
+		info.Files = make([]File, 0, len(files))
 		seen := make(map[string]bool, len(files))
 		for i, f := range files {
 			fd, ok := f.(map[string]any)

@@ -108,3 +108,79 @@ func TestCovers(t *testing.T) {
 		t.Error("full b must cover nil; different lengths never cover")
 	}
 }
+
+func TestCountRangeAndIterators(t *testing.T) {
+	for _, n := range []int{0, 1, 7, 8, 9, 63, 64, 65, 130, 200} {
+		b := New(n)
+		want := New(n)
+		excl := New(n)
+		for i := 0; i < n; i++ {
+			if i%3 == 0 || i%7 == 0 {
+				b.Set(i)
+			}
+			if i%2 == 0 {
+				want.Set(i)
+			}
+			if i%5 == 0 {
+				excl.Set(i)
+			}
+		}
+		// Verify CountRange on several slices including byte/word boundaries.
+		for _, r := range [][2]int{{0, n - 1}, {0, 0}, {n - 1, n - 1}, {1, n - 2}, {7, 65}, {63, 129}, {5, 6}} {
+			exp := 0
+			for i := max(0, r[0]); i <= min(n-1, r[1]); i++ {
+				if b.Has(i) {
+					exp++
+				}
+			}
+			if got := b.CountRange(r[0], r[1]); got != exp {
+				t.Fatalf("n=%d CountRange(%d,%d)=%d, want %d", n, r[0], r[1], got, exp)
+			}
+		}
+		// Verify ForEachSet matches Has.
+		var gotSet []int
+		b.ForEachSet(func(i int) bool {
+			gotSet = append(gotSet, i)
+			return true
+		})
+		if len(gotSet) != b.Count() {
+			t.Fatalf("n=%d ForEachSet len=%d, count=%d", n, len(gotSet), b.Count())
+		}
+		for _, idx := range gotSet {
+			if !b.Has(idx) {
+				t.Fatalf("n=%d ForEachSet yielded unset bit %d", n, idx)
+			}
+		}
+		// Verify ForEachAvailable matches (b & want &^ excl).
+		var gotAvail, wantAvail []int
+		for i := 0; i < n; i++ {
+			if b.Has(i) && want.Has(i) && !excl.Has(i) {
+				wantAvail = append(wantAvail, i)
+			}
+		}
+		b.ForEachAvailable(want, excl, func(i int) bool {
+			gotAvail = append(gotAvail, i)
+			return true
+		})
+		if len(gotAvail) != len(wantAvail) {
+			t.Fatalf("n=%d ForEachAvailable len=%d, want %d", n, len(gotAvail), len(wantAvail))
+		}
+		for i := range wantAvail {
+			if gotAvail[i] != wantAvail[i] {
+				t.Fatalf("n=%d ForEachAvailable[%d]=%d, want %d", n, i, gotAvail[i], wantAvail[i])
+			}
+		}
+		// Verify Covers across word boundaries.
+		sup := b.Clone()
+		if !sup.Covers(b) {
+			t.Fatalf("n=%d sup should cover b", n)
+		}
+		if n > 70 {
+			sup.Clear(69)
+			b.Set(69)
+			if sup.Covers(b) {
+				t.Fatalf("n=%d sup missing bit 69 should not cover b", n)
+			}
+		}
+	}
+}

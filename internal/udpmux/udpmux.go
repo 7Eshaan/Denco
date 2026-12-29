@@ -13,16 +13,28 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 )
+
+// pooledPacketCap covers standard uTP (<= 1232B) and DHT KRPC datagrams.
+const pooledPacketCap = 2048
+
+var packetPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, pooledPacketCap)
+		return &b
+	},
+}
 
 // Mux owns a UDP socket and its reader goroutine.
 type Mux struct {
 	conn *net.UDPConn
 
-	mu        sync.Mutex
-	endpoints []*Endpoint
-	closed    bool
-	done      chan struct{} // closed when the reader has stopped
+	endpoints atomic.Pointer[[]*Endpoint] // lock-free snapshot read by read()
+
+	mu     sync.Mutex
+	closed bool
+	done   chan struct{} // closed when the reader has stopped
 }
 
 // Listen opens a UDP socket ("udp4" or "udp6", addr like ":6881").
@@ -36,6 +48,8 @@ func Listen(network, addr string) (*Mux, error) {
 		return nil, err
 	}
 	m := &Mux{conn: conn, done: make(chan struct{})}
+	empty := []*Endpoint(nil)
+	m.endpoints.Store(&empty)
 	go m.read()
 	return m, nil
 }
@@ -55,7 +69,11 @@ func (m *Mux) Endpoint(match func([]byte) bool, queue int) *Endpoint {
 	if m.closed {
 		e.close()
 	}
-	m.endpoints = append(m.endpoints, e)
+	cur := *m.endpoints.Load()
+	next := make([]*Endpoint, len(cur)+1)
+	copy(next, cur)
+	next[len(cur)] = e
+	m.endpoints.Store(&next)
 	return e
 }
 
@@ -70,8 +88,9 @@ func (m *Mux) Close() error {
 }
 
 type packet struct {
-	b    []byte
-	from netip.AddrPort
+	b       []byte
+	poolBuf *[]byte
+	from    netip.AddrPort
 }
 
 func (m *Mux) read() {
@@ -82,7 +101,7 @@ func (m *Mux) read() {
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) || m.isClosed() {
 				m.mu.Lock()
-				for _, e := range m.endpoints {
+				for _, e := range *m.endpoints.Load() {
 					e.close()
 				}
 				m.mu.Unlock()
@@ -92,16 +111,27 @@ func (m *Mux) read() {
 		}
 		from = netip.AddrPortFrom(from.Addr().Unmap(), from.Port())
 		b := buf[:n]
-		m.mu.Lock()
-		eps := m.endpoints
-		m.mu.Unlock()
-		for _, e := range eps {
+		for _, e := range *m.endpoints.Load() {
 			if !e.match(b) {
 				continue
 			}
+			var pkt packet
+			pkt.from = from
+			if len(b) <= pooledPacketCap {
+				bp := packetPool.Get().(*[]byte)
+				cp := (*bp)[:len(b)]
+				copy(cp, b)
+				pkt.b, pkt.poolBuf = cp, bp
+			} else {
+				pkt.b = append([]byte(nil), b...)
+			}
 			select {
-			case e.in <- packet{append([]byte(nil), b...), from}:
+			case e.in <- pkt:
 			default: // its reader is behind: drop, like the network would
+				if pkt.poolBuf != nil {
+					*pkt.poolBuf = (*pkt.poolBuf)[:cap(*pkt.poolBuf)]
+					packetPool.Put(pkt.poolBuf)
+				}
 			}
 			break
 		}
@@ -129,7 +159,12 @@ type Endpoint struct {
 func (e *Endpoint) ReadFromUDPAddrPort(b []byte) (int, netip.AddrPort, error) {
 	select {
 	case p := <-e.in:
-		return copy(b, p.b), p.from, nil
+		n := copy(b, p.b)
+		if p.poolBuf != nil {
+			*p.poolBuf = (*p.poolBuf)[:cap(*p.poolBuf)]
+			packetPool.Put(p.poolBuf)
+		}
+		return n, p.from, nil
 	case <-e.done:
 		return 0, netip.AddrPort{}, net.ErrClosed
 	}

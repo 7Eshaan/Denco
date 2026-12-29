@@ -182,19 +182,22 @@ type Session struct {
 	left       atomic.Int64
 
 	// Loop-owned state. Only the loop goroutine touches these.
-	runCtx    context.Context // the context Run was started with
-	m         *pieces.Manager
-	peers     map[netip.AddrPort]*peerState
-	swarm     *swarm
-	hashing   int // pieces being verified/written
-	downRate  rate
-	upRate    rate
-	tracker   trackerInfo
-	dhtPeers  int   // peers the last DHT lookup found
-	paced     int64 // our share of Pacer's peer count
-	choke     chokeState
-	webSeeds  []*webSeed         // the torrent's url-list (webseed.go)
-	allPieces *bitfield.Bitfield // "has everything": what a web seed offers
+	runCtx      context.Context // the context Run was started with
+	m           *pieces.Manager
+	peers       map[netip.AddrPort]*peerState
+	swarm       *swarm
+	hashing     int    // pieces being verified/written
+	haveGen     uint64 // bumped whenever a piece verifies (lets publish skip cloning have)
+	snapHaveGen uint64
+	snapHave    *bitfield.Bitfield // loop-owned immutable reference to last published have
+	downRate    rate
+	upRate      rate
+	tracker     trackerInfo
+	dhtPeers    int   // peers the last DHT lookup found
+	paced       int64 // our share of Pacer's peer count
+	choke       chokeState
+	webSeeds    []*webSeed         // the torrent's url-list (webseed.go)
+	allPieces   *bitfield.Bitfield // "has everything": what a web seed offers
 
 	snapMu sync.Mutex
 	snap   snapshot
@@ -397,8 +400,15 @@ func (s *Session) Run(ctx context.Context) error {
 	for {
 		select {
 		case ev := <-s.events:
-			if d, ok := ev.(dialResult); ok && d.conn != nil {
-				d.conn.Close()
+			switch e := ev.(type) {
+			case dialResult:
+				if e.conn != nil {
+					e.conn.Close()
+				}
+			case msgEvent:
+				e.msg.Release()
+			case uploadRead:
+				e.msg.Release()
 			}
 		case <-done:
 			s.publish()
@@ -453,10 +463,10 @@ type (
 		contributors []pieces.PeerKey
 	}
 	uploadRead struct { // an uploader goroutine finished reading a block
-		p    *peerState
-		b    peer.Block
-		data []byte
-		err  error
+		p   *peerState
+		b   peer.Block
+		msg *peer.Message
+		err error
 	}
 	wakeEvent struct{} // AddPeers/addIncoming queued something, or pause toggled
 )
@@ -511,6 +521,8 @@ func (s *Session) handle(ctx context.Context, ev any) error {
 	case msgEvent:
 		if s.peers[e.p.addr] == e.p { // ignore stragglers from replaced peers
 			s.onMessage(e.p, e.msg)
+		} else {
+			e.msg.Release()
 		}
 	case closedEvent:
 		s.onPeerClosed(e.p)
@@ -545,14 +557,16 @@ func (s *Session) handle(ctx context.Context, ev any) error {
 // --- piece completion -----------------------------------------------------------
 
 // verifyAndWrite hashes a completed piece and, if good, writes it to disk —
-// off the loop goroutine, bounded by the number of CPUs.
+// off the loop goroutine. Only the CPU-bound SHA-1 hash holds hashSem so
+// disk writes don't starve hashing across sessions.
 func (s *Session) verifyAndWrite(ctx context.Context, index int, data []byte, contributors []pieces.PeerKey) {
 	s.hashing++
 	s.goHelper(func() {
+		defer s.m.ReleasePieceBuf(data)
 		hashSem <- struct{}{}
-		defer func() { <-hashSem }()
-		res := hashResult{index: index, contributors: contributors}
-		res.ok = pieces.Check(data, s.info.Pieces[index])
+		ok := pieces.Check(data, s.info.Pieces[index])
+		<-hashSem
+		res := hashResult{index: index, ok: ok, contributors: contributors}
 		if res.ok {
 			if _, err := s.st.WriteAt(data, int64(index)*s.info.PieceLength); err != nil {
 				res.ok, res.writeErr = false, err
@@ -582,13 +596,16 @@ func (s *Session) onHashResult(r hashResult) error {
 		}
 		return nil
 	}
+	s.haveGen++
 	s.left.Store(s.m.MissingBytes())
 	have := peer.Have(uint32(r.index))
 	for _, p := range s.peers {
 		if !p.has.Has(r.index) { // no point telling a peer about what it has
 			s.sendTo(p, have)
 		}
-		s.updateInterest(p)
+		if p.amInterested { // gaining a piece can only turn interested -> not-interested
+			s.updateInterest(p)
+		}
 	}
 	s.checkComplete()
 	return nil

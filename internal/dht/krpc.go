@@ -44,10 +44,11 @@ func distance(a, b ID) ID {
 
 // closer reports whether a is closer to target than b.
 func closer(target, a, b ID) bool {
-	da, db := distance(target, a), distance(target, b)
-	for i := range da {
-		if da[i] != db[i] {
-			return da[i] < db[i]
+	for i := range target {
+		da := target[i] ^ a[i]
+		db := target[i] ^ b[i]
+		if da != db {
+			return da < db
 		}
 	}
 	return false
@@ -201,13 +202,13 @@ func decodeNodes(s string, v6 bool) []NodeInfo {
 	if v6 {
 		size, ipLen = nodeLen6, 16
 	}
-	var out []NodeInfo
+	out := make([]NodeInfo, 0, len(s)/size)
 	for i := 0; i+size <= len(s); i += size {
-		var n NodeInfo
-		copy(n.ID[:], s[i:i+20])
-		addrs := compact.Parse(s[i+20:i+size], ipLen)
-		if len(addrs) == 1 && compact.Usable(addrs[0]) && isFamily(addrs[0], v6) {
-			n.Addr = addrs[0]
+		addr, ok := compact.ParseOne(s[i+20:i+size], ipLen)
+		if ok && compact.Usable(addr) && isFamily(addr, v6) {
+			var n NodeInfo
+			copy(n.ID[:], s[i:i+20])
+			n.Addr = addr
 			out = append(out, n)
 		}
 	}
@@ -218,18 +219,25 @@ func decodeNodes(s string, v6 bool) []NodeInfo {
 // for IPv4 and 18 for IPv6 (BEP 32: an IPv6 node returns IPv6 peers).
 func decodeValues(body map[string]any) []netip.AddrPort {
 	list, _ := bencode.GetList(body, "values")
-	var out []netip.AddrPort
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]netip.AddrPort, 0, len(list))
 	for _, v := range list {
 		s, ok := v.(string)
-		var a []netip.AddrPort
-		switch {
-		case ok && len(s) == compact.IPv4Len:
-			a = compact.Parse(s, 4)
-		case ok && len(s) == compact.IPv6Len:
-			a = compact.Parse(s, 16)
+		if !ok {
+			continue
 		}
-		if len(a) == 1 && compact.Usable(a[0]) {
-			out = append(out, a[0])
+		var a netip.AddrPort
+		var parsed bool
+		switch len(s) {
+		case compact.IPv4Len:
+			a, parsed = compact.ParseOne(s, 4)
+		case compact.IPv6Len:
+			a, parsed = compact.ParseOne(s, 16)
+		}
+		if parsed && compact.Usable(a) {
+			out = append(out, a)
 		}
 	}
 	return out

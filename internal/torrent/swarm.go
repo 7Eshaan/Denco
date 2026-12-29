@@ -14,8 +14,9 @@ const maxBackoff = 30 * time.Minute
 // swarm remembers every peer address we've heard of and decides whom to
 // dial next. Owned by the loop goroutine.
 type swarm struct {
-	base  time.Duration
-	addrs map[netip.AddrPort]*candidate
+	base         time.Duration
+	addrs        map[netip.AddrPort]*candidate
+	dialingCount int
 
 	// Bans and strikes are per IP: a peer that connects to us comes from a
 	// random port, so banning one address:port wouldn't keep it out. For
@@ -77,13 +78,17 @@ func (w *swarm) banKey(a netip.AddrPort) netip.AddrPort {
 // left alone so their backoff state survives repeated announces.
 func (w *swarm) add(addrs []netip.AddrPort) {
 	for _, a := range addrs {
-		a = netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
-		if !a.IsValid() || a.Port() == 0 || a.Addr().IsUnspecified() || (w.ipv4Only && a.Addr().Is6()) {
-			continue
-		}
-		if _, ok := w.addrs[a]; !ok {
-			w.addrs[a] = &candidate{}
-		}
+		w.addOne(a)
+	}
+}
+
+func (w *swarm) addOne(a netip.AddrPort) {
+	a = netip.AddrPortFrom(a.Addr().Unmap(), a.Port())
+	if !a.IsValid() || a.Port() == 0 || a.Addr().IsUnspecified() || (w.ipv4Only && a.Addr().Is6()) {
+		return
+	}
+	if _, ok := w.addrs[a]; !ok {
+		w.addrs[a] = &candidate{}
 	}
 }
 
@@ -95,7 +100,7 @@ func (w *swarm) addSome(addrs []netip.AddrPort, limit int) {
 		if len(w.addrs) >= limit {
 			return
 		}
-		w.add([]netip.AddrPort{a})
+		w.addOne(a)
 	}
 }
 
@@ -108,6 +113,7 @@ func (w *swarm) next(n int, now time.Time) []netip.AddrPort {
 		}
 		if c.state == idle && !now.Before(c.nextTry) && !w.isBanned(a) {
 			c.state = dialing
+			w.dialingCount++
 			out = append(out, a)
 		}
 	}
@@ -123,21 +129,34 @@ func (w *swarm) get(a netip.AddrPort) *candidate {
 	return c
 }
 
+func (w *swarm) setState(c *candidate, st candState) {
+	if c.state == st {
+		return
+	}
+	if c.state == dialing {
+		w.dialingCount--
+	}
+	if st == dialing {
+		w.dialingCount++
+	}
+	c.state = st
+}
+
 // dialFailed schedules a retry with exponential backoff.
 func (w *swarm) dialFailed(a netip.AddrPort, now time.Time) {
 	c := w.get(a)
-	c.state = idle
+	w.setState(c, idle)
 	c.failures++
 	c.nextTry = now.Add(w.backoff(c.failures))
 }
 
-func (w *swarm) connected(a netip.AddrPort) { w.get(a).state = connected }
+func (w *swarm) connected(a netip.AddrPort) { w.setState(w.get(a), connected) }
 
 // disconnected makes a peer dialable again. A peer that gave us data is
 // retried soon with its failure count reset; a useless one backs off.
 func (w *swarm) disconnected(a netip.AddrPort, useful bool) {
 	c := w.get(a)
-	c.state = idle
+	w.setState(c, idle)
 	if useful {
 		c.failures = 0
 		c.nextTry = time.Now().Add(w.base)
@@ -148,13 +167,19 @@ func (w *swarm) disconnected(a netip.AddrPort, useful bool) {
 }
 
 func (w *swarm) strike(a netip.AddrPort) int {
-	w.strikes[w.banKey(a)]++
-	return w.strikes[w.banKey(a)]
+	k := w.banKey(a)
+	w.strikes[k]++
+	return w.strikes[k]
 }
 
 func (w *swarm) ban(a netip.AddrPort) { w.banned[w.banKey(a)] = true }
 
-func (w *swarm) isBanned(a netip.AddrPort) bool { return w.banned[w.banKey(a)] }
+func (w *swarm) isBanned(a netip.AddrPort) bool {
+	if len(w.banned) == 0 {
+		return false
+	}
+	return w.banned[w.banKey(a)]
+}
 
 func (w *swarm) backoff(failures int) time.Duration {
 	d := w.base
@@ -165,6 +190,9 @@ func (w *swarm) backoff(failures int) time.Duration {
 }
 
 func (w *swarm) count(st candState) int {
+	if st == dialing {
+		return w.dialingCount
+	}
 	n := 0
 	for _, c := range w.addrs {
 		if c.state == st {

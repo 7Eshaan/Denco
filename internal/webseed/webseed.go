@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -185,7 +186,16 @@ func (c *Client) Fetch(ctx context.Context, base string, info *metainfo.Info, of
 	if off < 0 || end > info.TotalLength {
 		return fmt.Errorf("web seed: range [%d,%d) outside the torrent", off, end)
 	}
-	for i, f := range info.Files {
+	files := info.Files
+	start := 0
+	if len(files) > 1 {
+		start = sort.Search(len(files), func(i int) bool { return files[i].Offset+files[i].Length > off })
+	}
+	for i := start; i < len(files); i++ {
+		f := files[i]
+		if f.Offset >= end {
+			break
+		}
 		lo, hi := max(off, f.Offset), min(end, f.Offset+f.Length)
 		if lo >= hi {
 			continue
@@ -242,6 +252,7 @@ func (c *Client) get(ctx context.Context, u string, from, fileLen int64, dst []b
 	// Read exactly the range; a stalled server is given up after idleTimeout.
 	idle := time.AfterFunc(idleTimeout, cancel)
 	defer idle.Stop()
+	sawEOF := false
 	for got := 0; got < len(dst); {
 		n, err := resp.Body.Read(dst[got:])
 		idle.Reset(idleTimeout)
@@ -252,6 +263,9 @@ func (c *Client) get(ctx context.Context, u string, from, fileLen int64, dst []b
 			}
 		}
 		if err != nil {
+			if errors.Is(err, io.EOF) {
+				sawEOF = true
+			}
 			if got == len(dst) {
 				break
 			}
@@ -263,6 +277,11 @@ func (c *Client) get(ctx context.Context, u string, from, fileLen int64, dst []b
 			}
 			return fmt.Errorf("web seed %s: %w", hostOf(u), err)
 		}
+	}
+	if !sawEOF {
+		// Let http.Transport observe EOF so the TCP/TLS connection stays reusable.
+		var drain [1]byte
+		resp.Body.Read(drain[:])
 	}
 	return nil
 }

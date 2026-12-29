@@ -15,6 +15,7 @@ package ratelimit
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,6 +23,8 @@ const minBurst = 32 << 10
 
 // Limiter is safe for concurrent use.
 type Limiter struct {
+	rateAtomic atomic.Int64 // bytes/s; 0 = unlimited (lock-free fast path)
+
 	mu      sync.Mutex
 	rate    float64 // bytes/s; 0 = unlimited
 	burst   float64
@@ -43,9 +46,7 @@ func (l *Limiter) Rate() int64 {
 	if l == nil {
 		return 0
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return int64(l.rate)
+	return l.rateAtomic.Load()
 }
 
 // SetRate changes the limit. Debt from the old rate is forgiven, so
@@ -63,7 +64,9 @@ func (l *Limiter) SetRate(bytesPerSec int64) {
 }
 
 func (l *Limiter) setLocked(bytesPerSec int64, now time.Time) {
-	l.rate = float64(max(bytesPerSec, 0))
+	r := max(bytesPerSec, 0)
+	l.rateAtomic.Store(r)
+	l.rate = float64(r)
 	l.burst = max(l.rate/4, minBurst)
 	l.last = now
 }
@@ -77,7 +80,7 @@ func (l *Limiter) setLocked(bytesPerSec int64, now time.Time) {
 // by asking again the moment it is let through (DECISIONS D46). A rate
 // change forgives the debt and lets waiters go.
 func (l *Limiter) WaitN(ctx context.Context, n int) error {
-	if l == nil || n <= 0 {
+	if l == nil || n <= 0 || l.rateAtomic.Load() == 0 {
 		return nil
 	}
 	l.mu.Lock()

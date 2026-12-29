@@ -1,14 +1,47 @@
 package pieces
 
 import (
+	"math/bits"
 	"math/rand/v2"
 	"net/netip"
 	"slices"
+	"sync"
 
 	"github.com/7Eshaan/Denco/internal/bitfield"
 	"github.com/7Eshaan/Denco/internal/metainfo"
 	"github.com/7Eshaan/Denco/internal/peer"
 )
+
+// Shared pools for power-of-two piece lengths from 1 KiB (1<<10) to 16 MiB
+// (1<<24), so multiple sessions and restarts reuse warm multi-megabyte buffers.
+const (
+	minPoolShift = 10
+	maxPoolShift = 24
+)
+
+var sharedPiecePools [maxPoolShift - minPoolShift + 1]sync.Pool
+
+func init() {
+	for s := minPoolShift; s <= maxPoolShift; s++ {
+		sz := int64(1) << s
+		sharedPiecePools[s-minPoolShift].New = func() any {
+			b := make([]byte, sz)
+			return &b
+		}
+	}
+}
+
+func piecePoolFor(pieceLen int64) *sync.Pool {
+	if pieceLen >= 1<<minPoolShift && pieceLen <= 1<<maxPoolShift && pieceLen&(pieceLen-1) == 0 {
+		return &sharedPiecePools[bits.TrailingZeros64(uint64(pieceLen))-minPoolShift]
+	}
+	return &sync.Pool{
+		New: func() any {
+			b := make([]byte, pieceLen)
+			return &b
+		},
+	}
+}
 
 // PeerKey identifies a connected peer to the Manager.
 type PeerKey = netip.AddrPort
@@ -32,31 +65,91 @@ type Config struct {
 //	awaiting hash check) → have        (or back to missing if the hash fails)
 //
 // Not safe for concurrent use: the torrent session goroutine owns it.
+// ReleasePieceBuf is the one thread-safe method (pool return from hash workers).
 type Manager struct {
 	info *metainfo.Info
 	have *bitfield.Bitfield
 	want *bitfield.Bitfield // pieces of the files the user wants; nil = all (D44)
+	busy *bitfield.Bitfield // have ∪ active ∪ pending
 
-	avail   []int           // number of connected peers having each piece
-	active  map[int]*active // pieces being downloaded
-	pending map[int]bool    // complete in memory, being verified
+	avail       []int32         // number of connected peers having each piece
+	active      map[int]*active // pieces being downloaded
+	activeOrder []int           // sorted keys of active
+	pending     map[int]bool    // complete in memory, being verified
+
+	// O(1) byte/piece counters kept in sync with have and want.
+	wantedPieces    int
+	wantedHave      int
+	wantedBytes     int64
+	wantedHaveBytes int64
 
 	maxActive   int
 	randomFirst int
 	noEndgame   bool // SetEndgame(false): never request a block twice
 	rng         *rand.Rand
+	piecePool   *sync.Pool // immutable pointer; holds *[]byte of len info.PieceLength
 }
 
 type active struct {
-	data         []byte
-	blocks       []blockState
-	received     int // number of blocks done
-	contributors map[PeerKey]bool
+	data       []byte
+	blocks     []blockState
+	received   int // number of blocks done
+	inFlight   int // number of !done blocks with >=1 owner
+	firstUnreq int // hint: lowest block index that may be unrequested
+	peers      map[PeerKey]peerTrack
+}
+
+type peerTrack struct {
+	reqs        int
+	contributed bool
 }
 
 type blockState struct {
-	done   bool
-	owners []PeerKey // peers we've asked for this block (more than one only in endgame)
+	done     bool
+	hasOwner bool
+	owner    PeerKey
+	extra    []PeerKey // only populated in endgame when >1 peer requested this block
+}
+
+func (b *blockState) hasPeer(p PeerKey) bool {
+	if !b.hasOwner {
+		return false
+	}
+	if b.owner == p {
+		return true
+	}
+	return len(b.extra) > 0 && slices.Contains(b.extra, p)
+}
+
+func (b *blockState) addPeer(p PeerKey) (becameInFlight bool) {
+	if !b.hasOwner {
+		b.hasOwner = true
+		b.owner = p
+		return true
+	}
+	b.extra = append(b.extra, p)
+	return false
+}
+
+func (b *blockState) removePeer(p PeerKey) (removed, nowIdle bool) {
+	if !b.hasOwner {
+		return false, false
+	}
+	if b.owner == p {
+		if len(b.extra) > 0 {
+			b.owner = b.extra[0]
+			b.extra = slices.Delete(b.extra, 0, 1)
+			return true, false
+		}
+		b.hasOwner = false
+		b.owner = PeerKey{}
+		return true, true
+	}
+	if k := slices.Index(b.extra, p); k >= 0 {
+		b.extra = slices.Delete(b.extra, k, k+1)
+		return true, false
+	}
+	return false, false
 }
 
 // NewManager starts from have (pieces already verified, e.g. from resume
@@ -75,16 +168,61 @@ func NewManager(info *metainfo.Info, have *bitfield.Bitfield, cfg Config) *Manag
 	if rf <= 0 {
 		rf = 4
 	}
-	return &Manager{
+	pieceLen := info.PieceLength
+	m := &Manager{
 		info:        info,
 		have:        have,
-		avail:       make([]int, info.NumPieces()),
+		busy:        have.Clone(),
+		avail:       make([]int32, info.NumPieces()),
 		active:      make(map[int]*active),
 		pending:     make(map[int]bool),
-		maxActive:   max(4, int(budget/info.PieceLength)),
+		maxActive:   max(4, int(budget/pieceLen)),
 		randomFirst: rf,
 		rng:         rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64())),
+		piecePool:   piecePoolFor(pieceLen),
 	}
+	m.recomputeWanted()
+	return m
+}
+
+// ReleasePieceBuf returns a piece buffer handed out in Received.Data to the
+// Manager's pool once the caller is completely done with it. Safe to call
+// from any goroutine.
+func (m *Manager) ReleasePieceBuf(buf []byte) {
+	if int64(cap(buf)) == m.info.PieceLength {
+		b := buf[:cap(buf)]
+		m.piecePool.Put(&b)
+	}
+}
+
+func (m *Manager) recomputeWanted() {
+	n := m.info.NumPieces()
+	if m.want == nil {
+		m.wantedPieces = n
+		m.wantedBytes = m.info.TotalLength
+		m.wantedHave = m.have.Count()
+		m.wantedHaveBytes = m.info.TotalLength - m.MissingBytes()
+		return
+	}
+	m.wantedPieces = m.want.Count()
+	m.wantedBytes = int64(m.wantedPieces) * m.info.PieceLength
+	if n > 0 && m.want.Has(n-1) {
+		m.wantedBytes -= m.info.PieceLength - m.info.PieceSize(n-1)
+	}
+	var haveCount int
+	var haveBytes int64
+	lastIdx := n - 1
+	m.have.ForEachAvailable(m.want, nil, func(i int) bool {
+		haveCount++
+		if i == lastIdx {
+			haveBytes += m.info.PieceSize(i)
+		} else {
+			haveBytes += m.info.PieceLength
+		}
+		return true
+	})
+	m.wantedHave = haveCount
+	m.wantedHaveBytes = haveBytes
 }
 
 // --- state queries ------------------------------------------------------------
@@ -97,33 +235,35 @@ func (m *Manager) HasPiece(i int) bool { return m.have.Has(i) }
 
 // Complete reports whether every *wanted* piece is verified: the download
 // is finished, though with skipped files we are only a partial seed.
-func (m *Manager) Complete() bool { return m.have.Covers(m.want) }
+func (m *Manager) Complete() bool { return m.wantedHave == m.wantedPieces }
 
 // HaveAll reports whether every piece of the torrent is verified (a full seed).
 func (m *Manager) HaveAll() bool { return m.have.Full() }
 
 // BytesLeft is the size of the wanted pieces not yet verified.
-func (m *Manager) BytesLeft() int64 {
-	return m.sizeOf(func(i int) bool { return m.isWanted(i) && !m.have.Has(i) })
-}
+func (m *Manager) BytesLeft() int64 { return m.wantedBytes - m.wantedHaveBytes }
 
 // MissingBytes is the size of every piece not yet verified, wanted or not
 // (what trackers are told is "left", so they never count a partial seed
 // as a seed).
-func (m *Manager) MissingBytes() int64 { return m.sizeOf(func(i int) bool { return !m.have.Has(i) }) }
+func (m *Manager) MissingBytes() int64 {
+	n := m.info.NumPieces()
+	if n == 0 {
+		return 0
+	}
+	missing := n - m.have.Count()
+	if missing == 0 {
+		return 0
+	}
+	bytes := int64(missing) * m.info.PieceLength
+	if !m.have.Has(n - 1) {
+		bytes -= m.info.PieceLength - m.info.PieceSize(n-1)
+	}
+	return bytes
+}
 
 // WantedBytes is the size of all wanted pieces.
-func (m *Manager) WantedBytes() int64 { return m.sizeOf(m.isWanted) }
-
-func (m *Manager) sizeOf(include func(int) bool) int64 {
-	var n int64
-	for i := 0; i < m.info.NumPieces(); i++ {
-		if include(i) {
-			n += m.info.PieceSize(i)
-		}
-	}
-	return n
-}
+func (m *Manager) WantedBytes() int64 { return m.wantedBytes }
 
 // isWanted: piece i belongs to a file the user wants.
 func (m *Manager) isWanted(i int) bool { return m.want == nil || m.want.Has(i) }
@@ -140,12 +280,21 @@ func (m *Manager) SetWanted(want *bitfield.Bitfield) (abandoned []int) {
 		want = want.Clone()
 	}
 	m.want = want
-	for _, idx := range m.activeIndexes() {
+	m.recomputeWanted()
+
+	keep := m.activeOrder[:0]
+	for _, idx := range m.activeOrder {
 		if !m.isWanted(idx) {
+			a := m.active[idx]
 			delete(m.active, idx)
+			m.busy.Clear(idx)
+			m.ReleasePieceBuf(a.data)
 			abandoned = append(abandoned, idx)
+			continue
 		}
+		keep = append(keep, idx)
 	}
+	m.activeOrder = keep
 	return abandoned
 }
 
@@ -153,23 +302,24 @@ func (m *Manager) SetWanted(want *bitfield.Bitfield) (abandoned []int) {
 func (m *Manager) ActivePieces() int { return len(m.active) }
 
 // Availability returns how many connected peers have piece i.
-func (m *Manager) Availability(i int) int { return m.avail[i] }
-
-// wanted: we still need piece i — the user wants it, it isn't verified,
-// and nobody is already finishing it.
-func (m *Manager) wanted(i int) bool {
-	return m.isWanted(i) && !m.have.Has(i) && !m.pending[i]
-}
+func (m *Manager) Availability(i int) int { return int(m.avail[i]) }
 
 // Interesting reports whether a peer with peerHas has anything we want.
 // The session sends interested / not-interested based on this.
 func (m *Manager) Interesting(peerHas *bitfield.Bitfield) bool {
-	for i := 0; i < m.info.NumPieces(); i++ {
-		if peerHas.Has(i) && m.wanted(i) {
+	if m.Complete() {
+		return false
+	}
+	found := false
+	hasPending := len(m.pending) > 0
+	peerHas.ForEachAvailable(m.want, m.have, func(i int) bool {
+		if hasPending && m.pending[i] {
 			return true
 		}
-	}
-	return false
+		found = true
+		return false
+	})
+	return found
 }
 
 // --- availability ---------------------------------------------------------------
@@ -187,11 +337,32 @@ func (m *Manager) PeerHave(i int) {
 	}
 }
 
-func (m *Manager) addAvail(b *bitfield.Bitfield, d int) {
-	for i := range m.avail {
-		if b.Has(i) {
-			m.avail[i] = max(0, m.avail[i]+d)
+func (m *Manager) addAvail(b *bitfield.Bitfield, d int32) {
+	if b.Count() == 0 {
+		return
+	}
+	if b.Full() {
+		if d > 0 {
+			for i := range m.avail {
+				m.avail[i] += d
+			}
+		} else {
+			for i := range m.avail {
+				m.avail[i] = max(0, m.avail[i]+d)
+			}
 		}
+		return
+	}
+	if d > 0 {
+		b.ForEachSet(func(i int) bool {
+			m.avail[i] += d
+			return true
+		})
+	} else {
+		b.ForEachSet(func(i int) bool {
+			m.avail[i] = max(0, m.avail[i]+d)
+			return true
+		})
 	}
 }
 
@@ -207,27 +378,66 @@ func (m *Manager) addAvail(b *bitfield.Bitfield, d int) {
 //  4. endgame: blocks already requested from *other* peers, when nothing
 //     else is left to ask for.
 func (m *Manager) NextRequests(p PeerKey, peerHas *bitfield.Bitfield, n int) []peer.Block {
+	if n <= 0 || m.Complete() {
+		return nil
+	}
 	var out []peer.Block
 	take := func(idx int, a *active, endgame bool) {
+		if !endgame {
+			if a.received+a.inFlight >= len(a.blocks) {
+				return // all blocks done or already requested
+			}
+			for bi := a.firstUnreq; bi < len(a.blocks); bi++ {
+				b := &a.blocks[bi]
+				if b.done || b.hasOwner {
+					if bi == a.firstUnreq {
+						a.firstUnreq++
+					}
+					continue
+				}
+				if len(out) >= n {
+					return
+				}
+				if b.addPeer(p) {
+					a.inFlight++
+				}
+				pt := a.peers[p]
+				pt.reqs++
+				a.peers[p] = pt
+				if bi == a.firstUnreq {
+					a.firstUnreq++
+				}
+				if out == nil {
+					out = make([]peer.Block, 0, n)
+				}
+				out = append(out, m.block(idx, bi))
+			}
+			return
+		}
 		for bi := range a.blocks {
 			if len(out) >= n {
 				return
 			}
 			b := &a.blocks[bi]
-			if b.done || slices.Contains(b.owners, p) {
+			if b.done || b.hasPeer(p) {
 				continue
 			}
-			if len(b.owners) > 0 && !endgame {
-				continue
+			if b.addPeer(p) {
+				a.inFlight++
 			}
-			b.owners = append(b.owners, p)
+			pt := a.peers[p]
+			pt.reqs++
+			a.peers[p] = pt
+			if out == nil {
+				out = make([]peer.Block, 0, n)
+			}
 			out = append(out, m.block(idx, bi))
 		}
 	}
 
 	// 1. Continue pieces this peer is already working on, and adopt pieces
 	//    nobody is working on any more (their peer left or choked us).
-	for _, idx := range m.activeIndexes() {
+	for _, idx := range m.activeOrder {
 		if len(out) >= n {
 			return out
 		}
@@ -245,7 +455,7 @@ func (m *Manager) NextRequests(p PeerKey, peerHas *bitfield.Bitfield, n int) []p
 	}
 	// 3. Help with other peers' pieces (memory budget reached, or nothing
 	//    new this peer has).
-	for _, idx := range m.activeIndexes() {
+	for _, idx := range m.activeOrder {
 		if len(out) >= n {
 			return out
 		}
@@ -255,7 +465,7 @@ func (m *Manager) NextRequests(p PeerKey, peerHas *bitfield.Bitfield, n int) []p
 	}
 	// 4. Endgame.
 	if len(out) < n && !m.noEndgame && m.inEndgame() {
-		for _, idx := range m.activeIndexes() {
+		for _, idx := range m.activeOrder {
 			if len(out) >= n {
 				break
 			}
@@ -275,16 +485,25 @@ func (m *Manager) SetEndgame(on bool) { m.noEndgame = !on }
 // inEndgame: every missing piece is active or pending, and every block of
 // every active piece has been requested.
 func (m *Manager) inEndgame() bool {
-	for i := 0; i < m.info.NumPieces(); i++ {
-		if m.wanted(i) && m.active[i] == nil {
-			return false
+	wantedMissing := m.wantedPieces - m.wantedHave
+	if wantedMissing > len(m.active)+len(m.pending) {
+		return false
+	}
+	wantedPending := len(m.pending)
+	if m.want != nil && wantedPending > 0 {
+		wantedPending = 0
+		for idx := range m.pending {
+			if m.want.Has(idx) {
+				wantedPending++
+			}
 		}
 	}
+	if wantedMissing != len(m.active)+wantedPending {
+		return false
+	}
 	for _, a := range m.active {
-		for _, b := range a.blocks {
-			if !b.done && len(b.owners) == 0 {
-				return false
-			}
+		if a.received+a.inFlight < len(a.blocks) {
+			return false
 		}
 	}
 	return true
@@ -298,14 +517,12 @@ func (m *Manager) pickNew(peerHas *bitfield.Bitfield) (int, bool) {
 		return 0, false
 	}
 	random := m.have.Count()+len(m.pending) < m.randomFirst
-	best, bestAvail, ties := -1, 0, 0
-	for i := 0; i < m.info.NumPieces(); i++ {
-		if !peerHas.Has(i) || !m.wanted(i) || m.active[i] != nil {
-			continue
-		}
-		a := m.avail[i]
-		if random {
-			a = 0 // all candidates equal
+	best, ties := -1, 0
+	var bestAvail int32
+	peerHas.ForEachAvailable(m.want, m.busy, func(i int) bool {
+		var a int32
+		if !random {
+			a = m.avail[i]
 		}
 		switch {
 		case best < 0 || a < bestAvail:
@@ -317,27 +534,21 @@ func (m *Manager) pickNew(peerHas *bitfield.Bitfield) (int, bool) {
 				best = i
 			}
 		}
-	}
+		return true
+	})
 	return best, best >= 0
 }
 
 // abandonIdle frees one active slot held by a piece with no data and no
 // outstanding requests (e.g. its peer disconnected). Reports success.
 func (m *Manager) abandonIdle() bool {
-	for _, idx := range m.activeIndexes() {
+	for i, idx := range m.activeOrder {
 		a := m.active[idx]
-		if a.received > 0 {
-			continue
-		}
-		idle := true
-		for _, b := range a.blocks {
-			if len(b.owners) > 0 {
-				idle = false
-				break
-			}
-		}
-		if idle {
+		if a.received == 0 && a.inFlight == 0 {
 			delete(m.active, idx)
+			m.activeOrder = slices.Delete(m.activeOrder, i, i+1)
+			m.busy.Clear(idx)
+			m.ReleasePieceBuf(a.data)
 			return true
 		}
 	}
@@ -347,55 +558,42 @@ func (m *Manager) abandonIdle() bool {
 func (m *Manager) start(idx int) *active {
 	size := m.info.PieceSize(idx)
 	nb := int((size + peer.BlockSize - 1) / peer.BlockSize)
+	bp := m.piecePool.Get().(*[]byte)
 	a := &active{
-		data:         make([]byte, size),
-		blocks:       make([]blockState, nb),
-		contributors: map[PeerKey]bool{},
+		data:   (*bp)[:size],
+		blocks: make([]blockState, nb),
+		peers:  make(map[PeerKey]peerTrack, 2),
 	}
 	m.active[idx] = a
+	m.busy.Set(idx)
+	pos, _ := slices.BinarySearch(m.activeOrder, idx)
+	m.activeOrder = slices.Insert(m.activeOrder, pos, idx)
 	return a
+}
+
+func (m *Manager) removeActive(idx int) {
+	delete(m.active, idx)
+	if pos, ok := slices.BinarySearch(m.activeOrder, idx); ok {
+		m.activeOrder = slices.Delete(m.activeOrder, pos, pos+1)
+	}
 }
 
 // worksOn: p has blocks of this piece requested or delivered.
 func (a *active) worksOn(p PeerKey) bool {
-	if a.contributors[p] {
-		return true
-	}
-	for _, b := range a.blocks {
-		if slices.Contains(b.owners, p) {
-			return true
-		}
-	}
-	return false
+	pt := a.peers[p]
+	return pt.contributed || pt.reqs > 0
 }
 
 // orphaned: data has arrived but no block is requested from anyone, so
 // nobody would finish the piece unless someone adopts it.
 func (a *active) orphaned() bool {
-	if a.received == 0 {
-		return false // an empty idle piece is abandoned instead (abandonIdle)
-	}
-	for _, b := range a.blocks {
-		if len(b.owners) > 0 {
-			return false
-		}
-	}
-	return true
+	return a.received > 0 && a.inFlight == 0
 }
 
 func (m *Manager) block(idx, bi int) peer.Block {
 	begin := int64(bi) * peer.BlockSize
 	length := min(peer.BlockSize, m.info.PieceSize(idx)-begin)
 	return peer.Block{Index: uint32(idx), Begin: uint32(begin), Length: uint32(length)}
-}
-
-func (m *Manager) activeIndexes() []int {
-	idx := make([]int, 0, len(m.active))
-	for i := range m.active {
-		idx = append(idx, i)
-	}
-	slices.Sort(idx)
-	return idx
 }
 
 // --- receiving ------------------------------------------------------------------
@@ -435,23 +633,48 @@ func (m *Manager) BlockReceived(p PeerKey, index, begin uint32, data []byte) Rec
 	copy(a.data[begin:], data)
 	b.done = true
 	a.received++
-	a.contributors[p] = true
 
 	res := Received{Accepted: true}
-	for _, o := range b.owners {
-		if o != p {
-			res.Cancel = append(res.Cancel, o)
+	if b.hasOwner {
+		a.inFlight--
+		decReq := func(o PeerKey) {
+			if pt, ok := a.peers[o]; ok {
+				pt.reqs--
+				if pt.reqs <= 0 && !pt.contributed {
+					delete(a.peers, o)
+				} else {
+					a.peers[o] = pt
+				}
+			}
 		}
+		if b.owner != p {
+			res.Cancel = append(res.Cancel, b.owner)
+		}
+		decReq(b.owner)
+		for _, o := range b.extra {
+			if o != p {
+				res.Cancel = append(res.Cancel, o)
+			}
+			decReq(o)
+		}
+		b.hasOwner = false
+		b.owner = PeerKey{}
+		b.extra = nil
 	}
-	b.owners = nil
+	pt := a.peers[p]
+	pt.contributed = true
+	a.peers[p] = pt
 
 	if a.received == len(a.blocks) {
-		delete(m.active, int(index))
+		m.removeActive(int(index))
 		m.pending[int(index)] = true
 		res.Complete = true
 		res.Data = a.data
-		for c := range a.contributors {
-			res.Contributors = append(res.Contributors, c)
+		res.Contributors = make([]PeerKey, 0, len(a.peers))
+		for c, tr := range a.peers {
+			if tr.contributed {
+				res.Contributors = append(res.Contributors, c)
+			}
 		}
 	}
 	return res
@@ -466,7 +689,15 @@ func (m *Manager) PieceVerified(index int, ok bool) {
 	}
 	delete(m.pending, index)
 	if ok {
-		m.have.Set(index)
+		if !m.have.Has(index) {
+			m.have.Set(index)
+			if m.isWanted(index) {
+				m.wantedHave++
+				m.wantedHaveBytes += m.info.PieceSize(index)
+			}
+		}
+	} else {
+		m.busy.Clear(index)
 	}
 }
 
@@ -475,14 +706,32 @@ func (m *Manager) PieceVerified(index int, ok bool) {
 // from someone else. It returns the dropped blocks.
 func (m *Manager) PeerRequestsDropped(p PeerKey) []peer.Block {
 	var dropped []peer.Block
-	for _, idx := range m.activeIndexes() {
+	for _, idx := range m.activeOrder {
 		a := m.active[idx]
+		pt, ok := a.peers[p]
+		if !ok || pt.reqs == 0 {
+			continue
+		}
 		for bi := range a.blocks {
 			b := &a.blocks[bi]
-			if k := slices.Index(b.owners, p); k >= 0 {
-				b.owners = slices.Delete(b.owners, k, k+1)
+			if removed, nowIdle := b.removePeer(p); removed {
+				if nowIdle {
+					a.inFlight--
+					if bi < a.firstUnreq {
+						a.firstUnreq = bi
+					}
+				}
 				dropped = append(dropped, m.block(idx, bi))
+				pt.reqs--
+				if pt.reqs == 0 {
+					break
+				}
 			}
+		}
+		if pt.reqs <= 0 && !pt.contributed {
+			delete(a.peers, p)
+		} else {
+			a.peers[p] = pt
 		}
 	}
 	return dropped

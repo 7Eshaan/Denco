@@ -17,6 +17,7 @@ func TestDecodeValid(t *testing.T) {
 		{"i42e", int64(42)},
 		{"i-7e", int64(-7)},
 		{"i9223372036854775807e", int64(9223372036854775807)},
+		{"i-9223372036854775808e", int64(-9223372036854775808)},
 		{"0:", ""},
 		{"4:spam", "spam"},
 		{"3:\x00\xff\x01", "\x00\xff\x01"}, // binary-safe
@@ -50,8 +51,11 @@ func TestDecodeInvalid(t *testing.T) {
 		"ie",
 		"i-e",
 		"i-0e",  // negative zero
+		"i-01e", // negative leading zero
 		"i03e",  // leading zero
 		"i1.5e", // not an integer
+		"i9223372036854775808e",
+		"i-9223372036854775809e",
 		"i99999999999999999999e",
 		"4:spa",   // too short
 		"04:spam", // leading zero length
@@ -114,7 +118,7 @@ func TestDictSpans(t *testing.T) {
 	if string(spans["announce"]) != "3:url" {
 		t.Fatalf("announce span = %q", spans["announce"])
 	}
-	for _, bad := range []string{"", "le", "d4:infoi1e", "d4:infoi1eeX"} {
+	for _, bad := range []string{"", "le", "d4:infoi1e", "d4:infoi1eeX", "d4:infol1:a", "d4:infodi1ei2eee", "di1ei2ee"} {
 		if _, err := DictSpans([]byte(bad)); err == nil {
 			t.Errorf("DictSpans(%q) succeeded, want error", bad)
 		}
@@ -134,6 +138,8 @@ func TestEncode(t *testing.T) {
 		{[]string{"a", "bc"}, "l1:a2:bce"},
 		{[]any{1, "x"}, "li1e1:xe"},
 		{map[string]any{"b": 1, "a": "x"}, "d1:a1:x1:bi1ee"}, // keys sorted
+		{map[string]any{"k": 1, "j": 2, "i": 3, "h": 4, "g": 5, "f": 6, "e": 7, "d": 8, "c": 9, "b": 10, "a": 11},
+			"d1:ai11e1:bi10e1:ci9e1:di8e1:ei7e1:fi6e1:gi5e1:hi4e1:ii3e1:ji2e1:ki1ee"},
 		{map[string]string{"z": "1", "y": "2"}, "d1:y1:21:z1:1e"},
 		{Raw("i5e"), "i5e"},
 	}

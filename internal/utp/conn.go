@@ -2,6 +2,7 @@ package utp
 
 import (
 	"io"
+	"math/bits"
 	"net"
 	"net/netip"
 	"os"
@@ -42,11 +43,16 @@ type Conn struct {
 	connected      chan struct{} // Dial: closed when connected or failed
 	connOnce       sync.Once
 
-	mu      sync.Mutex
-	changed chan struct{} // closed and replaced on every change: wakes Read/Write
-	state   connState
-	err     error // why it ended (reads return it after the buffered data)
-	closing bool  // Close was called
+	mu           sync.Mutex
+	readSig      chan struct{} // buffered(1): wakes Read waiters without allocation
+	writeSig     chan struct{} // buffered(1): wakes Write waiters without allocation
+	readWaiters  int           // goroutines currently blocked in Read
+	writeWaiters int           // goroutines currently blocked in Write
+	state        connState
+	err          error // why it ended (reads return it after the buffered data)
+	closing      bool  // Close was called
+
+	txBuf [maxDatagram]byte // scratch buffer for outgoing datagrams (mu held)
 
 	// Sending.
 	seq           uint16 // next sequence number
@@ -103,6 +109,7 @@ type Conn struct {
 type outPacket struct {
 	typ        byte
 	seq        uint16
+	buf        []byte // reusable maxPayload backing buffer when pooled
 	payload    []byte
 	sentAt     time.Time
 	sends      int
@@ -112,11 +119,41 @@ type outPacket struct {
 	probed     bool // the tail-loss probe resent it
 }
 
+var outPktPool = sync.Pool{
+	New: func() any {
+		return &outPacket{buf: make([]byte, maxPayload)}
+	},
+}
+
+func getOutPacket(seq uint16, data []byte) *outPacket {
+	p := outPktPool.Get().(*outPacket)
+	p.typ = stData
+	p.seq = seq
+	p.payload = p.buf[:len(data)]
+	copy(p.payload, data)
+	p.sentAt = time.Time{}
+	p.sends = 0
+	p.acked = false
+	p.lost = false
+	p.fastResent = false
+	p.probed = false
+	return p
+}
+
+func releaseOutPacket(p *outPacket) {
+	if p == nil || cap(p.buf) != maxPayload {
+		return
+	}
+	p.payload = nil
+	outPktPool.Put(p)
+}
+
 func newConn(s *Socket, remote netip.AddrPort, recvID, sendID uint16, outgoing bool) *Conn {
 	now := time.Now()
 	c := &Conn{
 		s: s, remote: remote, recvID: recvID, sendID: sendID,
-		connected: make(chan struct{}), changed: make(chan struct{}),
+		connected: make(chan struct{}),
+		readSig:   make(chan struct{}, 1), writeSig: make(chan struct{}, 1),
 		cwnd: initialCwnd, ssthresh: maxCwnd, slowStart: true, rto: initialRTO,
 		peerWnd: maxPayload * 4, ooo: map[uint16][]byte{}, lastRecv: now, lastSend: now,
 	}
@@ -155,7 +192,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 		if c.err != nil {
 			return 0, c.err
 		}
-		if err := c.wait(c.readDeadline); err != nil {
+		if err := c.waitSig(c.readSig, &c.readWaiters, c.readDeadline); err != nil {
 			return 0, err
 		}
 	}
@@ -174,7 +211,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 		}
 		if room := c.s.cfg.SendBuffer - c.unsent() - c.inflightBytes; room > 0 {
 			n := min(room, len(p))
-			if c.soff > 0 && c.soff >= len(c.sendBuf)/2 {
+			if c.soff > 0 && (c.soff >= len(c.sendBuf)/2 || len(c.sendBuf)+n > cap(c.sendBuf)) {
 				c.sendBuf = append(c.sendBuf[:0], c.sendBuf[c.soff:]...)
 				c.soff = 0
 			}
@@ -183,7 +220,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 			c.flush(time.Now())
 			continue
 		}
-		if err := c.wait(c.writeDeadline); err != nil {
+		if err := c.waitSig(c.writeSig, &c.writeWaiters, c.writeDeadline); err != nil {
 			return total, err
 		}
 	}
@@ -224,7 +261,7 @@ func (c *Conn) SetDeadline(t time.Time) error {
 func (c *Conn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.readDeadline = t
-	c.broadcast()
+	c.signalRead()
 	c.mu.Unlock()
 	return nil
 }
@@ -232,38 +269,65 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 func (c *Conn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	c.writeDeadline = t
-	c.broadcast()
+	c.signalWrite()
 	c.mu.Unlock()
 	return nil
 }
 
-// broadcast wakes every waiter (mu held).
-func (c *Conn) broadcast() {
-	close(c.changed)
-	c.changed = make(chan struct{})
+func (c *Conn) signalRead() {
+	if c.readWaiters > 0 {
+		select {
+		case c.readSig <- struct{}{}:
+		default:
+		}
+	}
 }
 
-// wait sleeps until the next change or the deadline (mu held; released
-// while waiting).
-func (c *Conn) wait(deadline time.Time) error {
+func (c *Conn) signalWrite() {
+	if c.writeWaiters > 0 {
+		select {
+		case c.writeSig <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// broadcast wakes every Read and Write waiter (mu held).
+func (c *Conn) broadcast() {
+	c.signalRead()
+	c.signalWrite()
+}
+
+// waitSig sleeps until sig fires or deadline expires (mu held; released
+// while waiting). If multiple goroutines wait on the same sig, a woken
+// waiter relays the token so all waiters wake without allocating channels.
+func (c *Conn) waitSig(sig chan struct{}, waiters *int, deadline time.Time) error {
 	if !deadline.IsZero() && !time.Now().Before(deadline) {
 		return os.ErrDeadlineExceeded
 	}
-	ch := c.changed
+	*waiters++
 	c.mu.Unlock()
-	defer c.mu.Lock()
+	var err error
 	if deadline.IsZero() {
-		<-ch
-		return nil
+		<-sig
+	} else {
+		t := time.NewTimer(time.Until(deadline))
+		select {
+		case <-sig:
+		case <-t.C:
+			err = os.ErrDeadlineExceeded
+		}
+		t.Stop()
 	}
-	t := time.NewTimer(time.Until(deadline))
-	defer t.Stop()
-	select {
-	case <-ch:
-		return nil
-	case <-t.C:
-		return os.ErrDeadlineExceeded
+	c.mu.Lock()
+	*waiters--
+	if err == nil && *waiters > 0 {
+		select {
+		case sig <- struct{}{}:
+		default:
+		}
 	}
+	return err
 }
 
 // die ends the connection with err (mu held).
@@ -275,6 +339,12 @@ func (c *Conn) die(err error) {
 	if c.err == nil {
 		c.err = err
 	}
+	for _, p := range c.inflight {
+		releaseOutPacket(p)
+	}
+	clear(c.inflight)
+	c.inflight = c.inflight[:0]
+	c.inflightBytes, c.lostBytes = 0, 0
 	c.connOnce.Do(func() { close(c.connected) })
 	c.broadcast()
 	c.s.remove(c)
@@ -286,7 +356,7 @@ func (c *Conn) abort(err error, reset bool) {
 	defer c.mu.Unlock()
 	if reset && c.state == stateConnected {
 		h := header{typ: stReset, connID: c.sendID, ts: c.s.now(), seq: c.seq, ack: c.ack}
-		c.s.send(h.marshal(nil, nil), c.remote)
+		c.s.send(h.marshal(c.txBuf[:0], nil), c.remote)
 	}
 	c.die(err)
 }
@@ -323,7 +393,7 @@ func (c *Conn) flush(now time.Time) {
 			c.cwndLimited = true
 			return
 		}
-		p := &outPacket{typ: stData, seq: c.seq, payload: append([]byte(nil), c.sendBuf[c.soff:c.soff+n]...)}
+		p := getOutPacket(c.seq, c.sendBuf[c.soff:c.soff+n])
 		c.soff += n
 		c.seq++
 		c.inflight = append(c.inflight, p)
@@ -353,9 +423,10 @@ func (c *Conn) transmit(p *outPacket, now time.Time) {
 
 func (c *Conn) sendPacket(typ byte, seq uint16, payload []byte, now time.Time) {
 	room := c.recvRoom()
+	var sackBuf [maxSACK]byte
 	h := header{typ: typ, connID: c.sendID, ts: c.s.now(), tsDiff: c.lastTsDiff, wnd: uint32(room),
-		seq: seq, ack: c.ack, sack: c.sackBits()}
-	c.s.send(h.marshal(make([]byte, 0, maxDatagram), payload), c.remote)
+		seq: seq, ack: c.ack, sack: c.sackBits(&sackBuf)}
+	c.s.send(h.marshal(c.txBuf[:0], payload), c.remote)
 	c.ackPending, c.ackNow, c.advertised, c.lastSend = 0, false, room, now
 }
 
@@ -368,7 +439,7 @@ func (c *Conn) sendState() { c.sendPacket(stState, c.seq, nil, time.Now()) }
 func (c *Conn) sendSyn() {
 	now := time.Now()
 	h := header{typ: stSyn, connID: c.recvID, ts: c.s.now(), wnd: uint32(c.recvRoom()), seq: c.seq - 1}
-	c.s.send(h.marshal(nil, nil), c.remote)
+	c.s.send(h.marshal(c.txBuf[:0], nil), c.remote)
 	c.synSentAt, c.lastSend = now, now
 	c.synTries++
 }
@@ -387,24 +458,23 @@ func (c *Conn) recvRoom() int {
 	return max(0, c.s.cfg.RecvBuffer-(len(c.rbuf)-c.roff)-c.oooBytes)
 }
 
-// sackBits describes the packets held out of order past ack+1.
-func (c *Conn) sackBits() []byte {
+// sackBits describes the packets held out of order past ack+1 into dst.
+func (c *Conn) sackBits(dst *[maxSACK]byte) []byte {
 	if len(c.ooo) == 0 {
 		return nil
 	}
-	var bits [maxSACK]byte
 	hi := -1
 	for seq := range c.ooo {
 		i := int(seq - c.ack - 2)
 		if i >= 0 && i < maxSACK*8 {
-			bits[i/8] |= 1 << (i % 8)
+			dst[i/8] |= 1 << (i % 8)
 			hi = max(hi, i)
 		}
 	}
 	if hi < 0 {
 		return nil
 	}
-	return bits[:(hi/32+1)*4]
+	return dst[:(hi/32+1)*4]
 }
 
 // handle processes one packet for this connection (Socket reader).
@@ -440,10 +510,12 @@ func (c *Conn) handle(h header, payload []byte) {
 	}
 	oldWnd := c.peerWnd
 	c.peerWnd = int(h.wnd)
-	c.processAck(h, now)
+	acked := c.processAck(h, now)
 	if oldWnd < maxPayload && c.peerWnd >= maxPayload && len(c.inflight) > 0 {
 		c.transmit(c.inflight[0], now) // the window reopened: resend the probe now
 	}
+	prevRecv := len(c.rbuf) - c.roff
+	prevEOF := c.eof
 	if h.typ == stData || h.typ == stFin {
 		c.receive(h, payload)
 	}
@@ -452,7 +524,12 @@ func (c *Conn) handle(h header, payload []byte) {
 		c.sendState()
 	}
 	c.finishIfDone()
-	c.broadcast()
+	if len(c.rbuf)-c.roff > prevRecv || (c.eof && !prevEOF) {
+		c.signalRead()
+	}
+	if acked > 0 {
+		c.signalWrite()
+	}
 }
 
 // receive files a data or FIN packet (mu held).
@@ -510,7 +587,7 @@ func (c *Conn) take(b []byte) bool {
 	if len(b) > c.recvRoom() {
 		return false
 	}
-	if c.roff > 0 && c.roff >= len(c.rbuf)/2 {
+	if c.roff > 0 && (c.roff >= len(c.rbuf)/2 || len(c.rbuf)+len(b) > cap(c.rbuf)) {
 		c.rbuf = append(c.rbuf[:0], c.rbuf[c.roff:]...)
 		c.roff = 0
 	}
@@ -518,13 +595,22 @@ func (c *Conn) take(b []byte) bool {
 	return true
 }
 
-// processAck handles the ack number and selective acks (mu held).
-func (c *Conn) processAck(h header, now time.Time) {
+// processAck handles the ack number and selective acks (mu held), returning
+// the number of payload bytes acknowledged.
+func (c *Conn) processAck(h header, now time.Time) int {
 	acked := 0
 	c.ackRTT = -1
-	for len(c.inflight) > 0 && !seqLess(h.ack, c.inflight[0].seq) {
-		acked += c.acknowledge(c.inflight[0], now)
-		c.inflight = c.inflight[1:]
+	cut := 0
+	for cut < len(c.inflight) && !seqLess(h.ack, c.inflight[cut].seq) {
+		p := c.inflight[cut]
+		acked += c.acknowledge(p, now)
+		releaseOutPacket(p)
+		cut++
+	}
+	if cut > 0 {
+		rem := copy(c.inflight, c.inflight[cut:])
+		clear(c.inflight[rem:])
+		c.inflight = c.inflight[:rem]
 	}
 	sacked := 0
 	if h.sack != nil {
@@ -532,6 +618,7 @@ func (c *Conn) processAck(h header, now time.Time) {
 		for _, p := range c.inflight {
 			if i := int(p.seq - h.ack - 2); i >= 0 && i < len(h.sack)*8 && h.sack[i/8]>>(i%8)&1 == 1 {
 				acked += c.acknowledge(p, now)
+				releaseOutPacket(p)
 				sacked++
 				continue
 			}
@@ -574,6 +661,7 @@ func (c *Conn) processAck(h header, now time.Time) {
 	if acked > 0 {
 		c.ledbat(h.tsDiff, acked, now)
 	}
+	return acked
 }
 
 // acknowledge removes p's bytes from flight. Of the packets one ack
@@ -597,9 +685,7 @@ func (c *Conn) acknowledge(p *outPacket, now time.Time) int {
 func countBits(b []byte) int {
 	n := 0
 	for _, x := range b {
-		for ; x != 0; x &= x - 1 {
-			n++
-		}
+		n += bits.OnesCount8(x)
 	}
 	return n
 }
@@ -723,7 +809,7 @@ func (c *Conn) tick(now time.Time) {
 		}
 		if c.closing && now.After(c.closeBy) {
 			h := header{typ: stReset, connID: c.sendID, ts: c.s.now(), seq: c.seq, ack: c.ack}
-			c.s.send(h.marshal(nil, nil), c.remote)
+			c.s.send(h.marshal(c.txBuf[:0], nil), c.remote)
 			c.die(net.ErrClosed)
 		}
 	}

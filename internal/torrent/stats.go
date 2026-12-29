@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/7Eshaan/Denco/internal/bitfield"
-	"github.com/7Eshaan/Denco/internal/peerid"
 )
 
 // State is a session's overall status.
@@ -106,6 +105,17 @@ func (s *Session) Have() *bitfield.Bitfield {
 	return s.snap.have.Clone()
 }
 
+// InspectHave calls fn with a read-only view of the latest verified-pieces
+// bitfield without cloning it. fn must not mutate or retain the bitfield.
+func (s *Session) InspectHave(fn func(*bitfield.Bitfield)) {
+	s.snapMu.Lock()
+	have := s.snap.have
+	s.snapMu.Unlock()
+	// s.snap.have is replaced with a fresh immutable clone on publish(), so
+	// reading it after releasing snapMu is race-free.
+	fn(have)
+}
+
 // Peers returns the latest connected-peer list, fastest first.
 func (s *Session) Peers() []PeerInfo {
 	s.snapMu.Lock()
@@ -115,7 +125,12 @@ func (s *Session) Peers() []PeerInfo {
 
 // publish rebuilds the snapshot (loop goroutine only).
 func (s *Session) publish() {
-	have := s.m.Have()
+	have := s.snapHave
+	if have == nil || s.haveGen != s.snapHaveGen {
+		have = s.m.Have()
+		s.snapHave = have
+		s.snapHaveGen = s.haveGen
+	}
 	st := Stats{
 		Name:            s.info.Name,
 		TotalBytes:      s.info.TotalLength,
@@ -152,7 +167,7 @@ func (s *Session) publish() {
 		}
 		peers = append(peers, PeerInfo{
 			Addr:         p.addr,
-			Client:       peerid.ClientName(p.conn.Peer.PeerID),
+			Client:       p.client,
 			Outgoing:     p.conn.Outgoing,
 			Encrypted:    p.conn.Encrypted,
 			UTP:          p.conn.UTP,

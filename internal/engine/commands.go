@@ -287,6 +287,7 @@ func (e *Engine) SetFilesWanted(ref string, files []int, wanted bool) ([]File, e
 	var sess *torrent.Session
 	if !slices.Equal(list, t.state.Skip) {
 		t.state.Skip = list
+		t.invalidateSkipCacheLocked()
 		want := t.wantLocked()
 		switch {
 		case t.sess != nil:

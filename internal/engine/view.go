@@ -214,13 +214,14 @@ func (e *Engine) Files(ref string) ([]File, error) {
 }
 
 func (e *Engine) filesLocked(t *entry) []File {
-	have := t.haveLocked()
 	skip := t.skipLocked()
 	out := make([]File, len(t.layout.Files))
-	for i, f := range t.layout.Files {
-		out[i] = File{Index: i, Path: f.Rel, Size: f.Length, Done: fileDone(&t.mi.Info, have, f),
-			Skipped: i < len(skip) && skip[i], Renamed: f.Renamed}
-	}
+	t.withHaveLocked(func(have *bitfield.Bitfield) {
+		for i, f := range t.layout.Files {
+			out[i] = File{Index: i, Path: f.Rel, Size: f.Length, Done: fileDone(&t.mi.Info, have, f),
+				Skipped: i < len(skip) && skip[i], Renamed: f.Renamed}
+		}
+	})
 	return out
 }
 
@@ -280,37 +281,78 @@ func (e *Engine) Overview() Overview {
 		st := e.portmap.Status()
 		o.PortMap = &st
 	}
-	q := e.queueRanksLocked()
 	for _, t := range e.byID {
 		if t.removing {
 			continue
 		}
-		v := e.view(t, q)
 		o.Torrents++
-		o.ByState[v.State]++
-		if v.Complete {
+		if t.mi == nil {
+			if t.fetcher != nil {
+				o.Peers += t.fetcher.Status().Peers
+			}
+			var st State
+			switch {
+			case t.err != nil:
+				st = StateError
+			case t.paused:
+				st = StatePaused
+			case t.running:
+				st = StateMetadata
+			default:
+				st = StateQueued
+			}
+			o.ByState[st]++
+			continue
+		}
+		var sessStats torrent.Stats
+		if t.sess != nil {
+			sessStats = t.sess.Stats()
+			o.DownloadRate += sessStats.DownloadRate
+			o.UploadRate += sessStats.UploadRate
+			o.Peers += sessStats.Peers
+			o.Downloaded += sessStats.Downloaded
+			o.Uploaded += sessStats.Uploaded
+			o.EncryptedPeers += sessStats.Encrypted
+			o.UTPPeers += sessStats.UTP
+		}
+		var complete bool
+		want := t.wantLocked()
+		t.withHaveLocked(func(have *bitfield.Bitfield) {
+			complete = have.Covers(want)
+		})
+		if complete {
 			o.Complete++
 		}
-		o.DownloadRate += v.DownloadRate
-		o.UploadRate += v.UploadRate
-		o.Peers += v.Peers
-		if t.sess != nil {
-			st := t.sess.Stats()
-			o.Downloaded += st.Downloaded
-			o.Uploaded += st.Uploaded
-			o.EncryptedPeers += st.Encrypted
-			o.UTPPeers += st.UTP
+		var st State
+		switch {
+		case t.err != nil:
+			st = StateError
+		case t.paused:
+			st = StatePaused
+		case t.finished:
+			st = StateFinished
+		case t.checking:
+			st = StateChecking
+		case t.sess != nil:
+			st = sessionState(sessStats.State)
+		case t.running:
+			st = StateChecking
+		default:
+			st = StateQueued
 		}
+		o.ByState[st]++
 	}
 	return o
 }
 
-// haveLocked is the best current knowledge of verified pieces.
-func (t *entry) haveLocked() *bitfield.Bitfield {
+// withHaveLocked invokes fn with a read-only view of t's verified pieces,
+// avoiding cloning the bitfield for running sessions.
+func (t *entry) withHaveLocked(fn func(*bitfield.Bitfield)) {
 	if t.sess != nil {
-		return t.sess.Have()
+		t.sess.InspectHave(fn)
+		return
 	}
-	return t.have
+	fn(t.have)
 }
 
 func (e *Engine) viewLocked(t *entry) Torrent { return e.view(t, e.queueRanksLocked()) }
@@ -352,11 +394,17 @@ func (e *Engine) view(t *entry, q *queueRanks) Torrent {
 	v.Private, v.Files, v.PieceLength = info.Private, len(info.Files), info.PieceLength
 	v.WebSeeds = len(t.mi.URLList)
 	v.TotalBytes, v.PiecesTotal = info.TotalLength, info.NumPieces()
-	have := t.haveLocked()
-	v.WantedBytes, v.DoneBytes, v.SkippedFiles = selection(info, t.layout, have, t.skipLocked())
-	v.PiecesHave = have.Count()
+	skip := t.skipLocked()
+	want := t.wantLocked()
+	t.withHaveLocked(func(have *bitfield.Bitfield) {
+		v.WantedBytes, v.DoneBytes, v.SkippedFiles = selection(info, t.layout, have, skip)
+		v.PiecesHave = have.Count()
+		v.Complete = have.Covers(want)
+	})
+	var sessState torrent.State
 	if t.sess != nil {
 		st := t.sess.Stats()
+		sessState = st.State
 		v.DownloadRate, v.UploadRate = st.DownloadRate, st.UploadRate
 		v.Downloaded += st.Downloaded // lifetime = saved totals + this run
 		v.Uploaded += st.Uploaded
@@ -367,7 +415,6 @@ func (e *Engine) view(t *entry, q *queueRanks) Torrent {
 		v.DHTPeers = st.DHTPeers
 		v.WebSeedsActive = st.WebSeedsActive
 	}
-	v.Complete = have.Covers(t.wantLocked())
 	if v.Complete {
 		v.ETA = 0
 	}
@@ -384,7 +431,7 @@ func (e *Engine) view(t *entry, q *queueRanks) Torrent {
 	case t.checking:
 		v.State = StateChecking
 	case t.sess != nil:
-		v.State = sessionState(t.sess.Stats().State)
+		v.State = sessionState(sessState)
 	case t.running:
 		v.State = StateChecking // between check and session start
 	default:
@@ -404,10 +451,30 @@ func sessionState(s torrent.State) State {
 	}
 }
 
+// haveBytes returns the total bytes covered by verified pieces in O(1).
+func haveBytes(info *metainfo.Info, have *bitfield.Bitfield) int64 {
+	c := have.Count()
+	if c == 0 {
+		return 0
+	}
+	n := info.NumPieces()
+	if c == n {
+		return info.TotalLength
+	}
+	total := int64(c) * info.PieceLength
+	if have.Has(n - 1) {
+		total -= info.PieceLength - info.PieceSize(n-1)
+	}
+	return total
+}
+
 // selection sums the wanted files: their size, how much of it verified
 // pieces cover, and how many files are skipped. Counting by file (not by
 // piece) keeps a border piece's bytes in a skipped file out of the totals.
 func selection(info *metainfo.Info, layout *storage.Layout, have *bitfield.Bitfield, skip []bool) (wanted, done int64, skipped int) {
+	if len(skip) == 0 {
+		return info.TotalLength, haveBytes(info, have), 0
+	}
 	for i, f := range layout.Files {
 		if i < len(skip) && skip[i] {
 			skipped++
@@ -421,17 +488,31 @@ func selection(info *metainfo.Info, layout *storage.Layout, have *bitfield.Bitfi
 
 // fileDone counts the bytes of f covered by verified pieces.
 func fileDone(info *metainfo.Info, have *bitfield.Bitfield, f storage.File) int64 {
-	if f.Length == 0 {
+	if f.Length == 0 || have.Count() == 0 {
 		return 0
 	}
+	if have.Full() {
+		return f.Length
+	}
+	pl := info.PieceLength
 	end := f.Offset + f.Length
-	var n int64
-	for p := int(f.Offset / info.PieceLength); int64(p)*info.PieceLength < end; p++ {
-		if !have.Has(p) {
-			continue
+	first := int(f.Offset / pl)
+	last := int((end - 1) / pl)
+	if first == last {
+		if have.Has(first) {
+			return f.Length
 		}
-		start := int64(p) * info.PieceLength
-		n += min(end, start+info.PieceSize(p)) - max(f.Offset, start)
+		return 0
+	}
+	var n int64
+	if have.Has(first) {
+		n += int64(first+1)*pl - f.Offset
+	}
+	if first+1 <= last-1 {
+		n += int64(have.CountRange(first+1, last-1)) * pl
+	}
+	if have.Has(last) {
+		n += end - int64(last)*pl
 	}
 	return n
 }

@@ -523,16 +523,32 @@ func (c *Conn) fail(err error) {
 	})
 }
 
+const connBufSize = 64 * 1024
+
+var (
+	bufioReaderPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, connBufSize) },
+	}
+	bufioWriterPool = sync.Pool{
+		New: func() any { return bufio.NewWriterSize(nil, connBufSize) },
+	}
+)
+
 func (c *Conn) readLoop() {
 	defer close(c.in)
 	// The idle deadline is re-armed before every socket read, not once per
 	// message: time spent waiting on our own download limit (between
 	// reads) must not count as the peer being silent (D46).
-	var src io.Reader = countingReader{deadlineReader{c.nc, c.opts.IdleTimeout}, &c.bytesRead}
+	var src io.Reader = countingReader{&deadlineReader{nc: c.nc, idle: c.opts.IdleTimeout}, &c.bytesRead}
 	src = limitedReader{src, c}
-	r := bufio.NewReaderSize(src, 32*1024)
+	r := bufioReaderPool.Get().(*bufio.Reader)
+	r.Reset(src)
+	defer func() {
+		r.Reset(nil)
+		bufioReaderPool.Put(r)
+	}()
 	for {
-		m, err := ReadMessage(r)
+		m, err := readMessage(r, true)
 		if err != nil {
 			c.fail(c.readErr(err))
 			return
@@ -543,6 +559,7 @@ func (c *Conn) readLoop() {
 		select {
 		case c.in <- m:
 		case <-c.done:
+			m.Release()
 			return
 		}
 	}
@@ -565,13 +582,21 @@ func (c *Conn) readErr(err error) error {
 }
 
 func (c *Conn) writeLoop() {
-	w := bufio.NewWriterSize(countingWriter{c.nc, &c.bytesWritten}, 32*1024)
+	dw := &deadlineWriter{nc: c.nc, timeout: c.opts.WriteTimeout}
+	w := bufioWriterPool.Get().(*bufio.Writer)
+	w.Reset(countingWriter{dw, &c.bytesWritten})
+	defer func() {
+		w.Reset(nil)
+		bufioWriterPool.Put(w)
+	}()
 	keepAlive := time.NewTimer(c.opts.KeepAliveInterval)
 	defer keepAlive.Stop()
 
 	write := func(m *Message) error {
-		c.nc.SetWriteDeadline(time.Now().Add(c.opts.WriteTimeout))
-		_, err := w.Write(m.Marshal())
+		err := writeMessage(w, m)
+		if m != nil && m.poolBuf != nil {
+			m.Release()
+		}
 		return err
 	}
 	for {
@@ -634,15 +659,40 @@ func (cr countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// deadlineReader gives every read idle time to wait for data.
+// deadlineReader gives every read idle time to wait for data. For long
+// timeouts (>= 4s), it re-arms at most once per second to avoid per-read
+// timer churn during high-throughput transfers.
 type deadlineReader struct {
 	nc   net.Conn
 	idle time.Duration
+	last time.Time
 }
 
-func (d deadlineReader) Read(p []byte) (int, error) {
-	d.nc.SetReadDeadline(time.Now().Add(d.idle))
+func (d *deadlineReader) Read(p []byte) (int, error) {
+	now := time.Now()
+	if d.idle < 4*time.Second || d.last.IsZero() || now.Sub(d.last) >= time.Second {
+		d.nc.SetReadDeadline(now.Add(d.idle))
+		d.last = now
+	}
 	return d.nc.Read(p)
+}
+
+// deadlineWriter arms the write deadline before actual underlying socket
+// writes (not buffered messages), throttling re-arms to once per second for
+// long timeouts.
+type deadlineWriter struct {
+	nc      net.Conn
+	timeout time.Duration
+	last    time.Time
+}
+
+func (d *deadlineWriter) Write(p []byte) (int, error) {
+	now := time.Now()
+	if d.timeout < 4*time.Second || d.last.IsZero() || now.Sub(d.last) >= time.Second {
+		d.nc.SetWriteDeadline(now.Add(d.timeout))
+		d.last = now
+	}
+	return d.nc.Write(p)
 }
 
 // limitedReader charges every read to the connection's rate limiters —

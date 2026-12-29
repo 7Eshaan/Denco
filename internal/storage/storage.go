@@ -40,19 +40,31 @@ type Options struct {
 	Skipped []bool
 }
 
+type fileHandle struct {
+	f       *os.File
+	refs    int  // active ReadAt / WriteAt / Sync operations
+	dirty   bool // written since last Sync
+	evicted bool // removed from handles map; close once refs == 0
+}
+
 // Storage reads and writes torrent byte ranges across the layout's files.
 //
-// It is safe for concurrent use. Operations are serialised by one mutex:
-// simple and correct, and one torrent's disk I/O is rarely the bottleneck.
-// See DECISIONS D21.
+// It is safe for concurrent use. ReadAt, WriteAt and Sync execute their OS
+// I/O concurrently under ioMu.RLock without holding the handle-table mutex
+// (mu); Close and DeleteFiles acquire ioMu.Lock so every handle is idle
+// before closing or removing files. Lock order is always ioMu -> mu.
 type Storage struct {
 	layout   *Layout
 	maxOpen  int
 	readOnly bool
 
+	ioMu sync.RWMutex // RLock for ReadAt/WriteAt/Sync; Lock for Close/DeleteFiles
+
 	mu      sync.Mutex
-	handles map[int]*os.File // file index → open handle
-	lru     []int            // file indexes, least recently used first
+	handles map[int]*fileHandle   // file index -> open handle
+	opening map[int]chan struct{} // file indexes currently being opened
+	dirs    map[string]bool       // parent directories already created
+	lru     []int                 // file indexes, least recently used first
 	closed  bool
 }
 
@@ -65,14 +77,18 @@ func Open(layout *Layout, opts Options) (*Storage, error) {
 			return nil, fmt.Errorf("%w: %s", ErrExists, summarize(ex))
 		}
 	}
+	maxOpen := opts.MaxOpenFiles
+	if maxOpen <= 0 {
+		maxOpen = 32
+	}
 	s := &Storage{
 		layout:   layout,
-		maxOpen:  opts.MaxOpenFiles,
+		maxOpen:  maxOpen,
 		readOnly: opts.ReadOnly,
-		handles:  make(map[int]*os.File),
-	}
-	if s.maxOpen <= 0 {
-		s.maxOpen = 32
+		handles:  make(map[int]*fileHandle, min(maxOpen, len(layout.Files))),
+		opening:  make(map[int]chan struct{}),
+		dirs:     make(map[string]bool),
+		lru:      make([]int, 0, maxOpen),
 	}
 	for i, f := range layout.Files {
 		if f.Length == 0 && !opts.ReadOnly && !(i < len(opts.Skipped) && opts.Skipped[i]) {
@@ -106,15 +122,15 @@ func (s *Storage) span(p []byte, off int64, write bool) (int, error) {
 	if off < 0 || off+int64(len(p)) > s.layout.TotalLength() {
 		return 0, fmt.Errorf("storage: range [%d,+%d) outside torrent (%d bytes)", off, len(p), s.layout.TotalLength())
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return 0, ErrClosed
-	}
+	s.ioMu.RLock()
+	defer s.ioMu.RUnlock()
 
 	files := s.layout.Files
-	// First file whose end is past off.
-	i := sort.Search(len(files), func(i int) bool { return files[i].Offset+files[i].Length > off })
+	i := 0
+	if len(files) > 1 {
+		// First file whose end is past off.
+		i = sort.Search(len(files), func(i int) bool { return files[i].Offset+files[i].Length > off })
+	}
 	done := 0
 	for done < len(p) && i < len(files) {
 		f := files[i]
@@ -124,20 +140,21 @@ func (s *Storage) span(p []byte, off int64, write bool) (int, error) {
 		}
 		inFile := off + int64(done) - f.Offset
 		n := min(int64(len(p)-done), f.Length-inFile)
-		h, err := s.handle(i, write)
+		fh, err := s.acquireHandle(i, write)
 		if err != nil {
 			return done, err
 		}
 		chunk := p[done : done+int(n)]
 		if write {
-			_, err = h.WriteAt(chunk, inFile)
+			_, err = fh.f.WriteAt(chunk, inFile)
 		} else {
-			_, err = h.ReadAt(chunk, inFile)
+			_, err = fh.f.ReadAt(chunk, inFile)
 			if errors.Is(err, io.EOF) {
 				// File shorter than expected (never fully written / truncated).
 				err = fmt.Errorf("storage: %s is shorter than expected: %w", f.Rel, io.ErrUnexpectedEOF)
 			}
 		}
+		s.releaseHandle(fh)
 		if err != nil {
 			return done, err
 		}
@@ -147,69 +164,164 @@ func (s *Storage) span(p []byte, off int64, write bool) (int, error) {
 	return done, nil
 }
 
-// handle returns an open handle for file i, opening (and for writes,
-// creating) it if needed. Caller holds s.mu.
-func (s *Storage) handle(i int, create bool) (*os.File, error) {
-	if h, ok := s.handles[i]; ok {
-		s.touch(i)
-		return h, nil
-	}
-	f := s.layout.Files[i]
-	flags := os.O_RDWR
-	if s.readOnly {
-		flags = os.O_RDONLY
-	}
-	if create {
-		if err := os.MkdirAll(filepath.Dir(f.Path), 0o755); err != nil {
+// acquireHandle returns a refcounted open handle for file i, opening (and for
+// writes, creating) it if needed. Caller holds s.ioMu.RLock.
+func (s *Storage) acquireHandle(i int, create bool) (*fileHandle, error) {
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return nil, ErrClosed
+		}
+		if fh, ok := s.handles[i]; ok {
+			s.touch(i)
+			fh.refs++
+			if create {
+				fh.dirty = true
+			}
+			s.mu.Unlock()
+			return fh, nil
+		}
+		if wait, ok := s.opening[i]; ok {
+			s.mu.Unlock()
+			<-wait
+			continue
+		}
+		wait := make(chan struct{})
+		s.opening[i] = wait
+		f := s.layout.Files[i]
+		dir := filepath.Dir(f.Path)
+		dirDone := s.dirs[dir]
+		s.mu.Unlock()
+
+		flags := os.O_RDWR
+		if s.readOnly {
+			flags = os.O_RDONLY
+		}
+		var err error
+		if create {
+			if !dirDone {
+				err = os.MkdirAll(dir, 0o755)
+			}
+			flags |= os.O_CREATE
+		}
+		var h *os.File
+		if err == nil {
+			h, err = os.OpenFile(f.Path, flags, 0o644)
+		}
+
+		s.mu.Lock()
+		delete(s.opening, i)
+		close(wait)
+		if err != nil {
+			s.mu.Unlock()
 			return nil, fmt.Errorf("storage: %w", err)
 		}
-		flags |= os.O_CREATE
+		if create {
+			s.dirs[dir] = true
+		}
+		var toClose *os.File
+		if len(s.handles) >= s.maxOpen {
+			toClose = s.evictOldest()
+		}
+		fh := &fileHandle{f: h, refs: 1, dirty: create}
+		s.handles[i] = fh
+		s.lru = append(s.lru, i)
+		s.mu.Unlock()
+
+		if toClose != nil {
+			toClose.Close()
+		}
+		return fh, nil
 	}
-	h, err := os.OpenFile(f.Path, flags, 0o644)
-	if err != nil {
-		return nil, fmt.Errorf("storage: %w", err)
+}
+
+func (s *Storage) releaseHandle(fh *fileHandle) {
+	s.mu.Lock()
+	fh.refs--
+	var toClose *os.File
+	if fh.evicted && fh.refs == 0 {
+		toClose = fh.f
+		fh.f = nil
 	}
-	if len(s.handles) >= s.maxOpen {
-		s.evictOldest()
+	s.mu.Unlock()
+	if toClose != nil {
+		toClose.Close()
 	}
-	s.handles[i] = h
-	s.lru = append(s.lru, i)
-	return h, nil
 }
 
 func (s *Storage) touch(i int) {
+	n := len(s.lru)
+	if n > 0 && s.lru[n-1] == i {
+		return // already most-recently used (common single-file fast path)
+	}
 	for k, v := range s.lru {
 		if v == i {
 			copy(s.lru[k:], s.lru[k+1:])
-			s.lru[len(s.lru)-1] = i
+			s.lru[n-1] = i
 			return
 		}
 	}
 }
 
-func (s *Storage) evictOldest() {
-	old := s.lru[0]
-	s.lru = s.lru[1:]
-	s.handles[old].Close()
-	delete(s.handles, old)
+// evictOldest removes the least-recently-used handle from the cache and
+// returns its *os.File if it has no in-flight operations and can be closed
+// immediately. Caller holds s.mu.
+func (s *Storage) evictOldest() *os.File {
+	oldIdx := s.lru[0]
+	copy(s.lru, s.lru[1:])
+	s.lru = s.lru[:len(s.lru)-1]
+	fh := s.handles[oldIdx]
+	delete(s.handles, oldIdx)
+	fh.evicted = true
+	if fh.refs == 0 {
+		f := fh.f
+		fh.f = nil
+		return f
+	}
+	return nil
 }
 
-// Sync flushes all open files to disk (called before saving resume data, so
-// the "have" bitfield never claims pieces that only exist in OS buffers).
+// Sync flushes all open files that were written since the last Sync (called
+// before saving resume data, so the "have" bitfield never claims pieces that
+// only exist in OS buffers).
 func (s *Storage) Sync() error {
+	s.ioMu.RLock()
+	defer s.ioMu.RUnlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	var errs []error
-	for _, h := range s.handles {
-		if err := h.Sync(); err != nil {
-			errs = append(errs, err)
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	var dirty []*fileHandle
+	for _, fh := range s.handles {
+		if fh.dirty {
+			fh.dirty = false
+			fh.refs++
+			dirty = append(dirty, fh)
 		}
+	}
+	s.mu.Unlock()
+
+	var errs []error
+	for _, fh := range dirty {
+		err := fh.f.Sync()
+		if err != nil {
+			errs = append(errs, err)
+			s.mu.Lock()
+			fh.dirty = true // retry on the next Sync
+			s.mu.Unlock()
+		}
+		s.releaseHandle(fh)
 	}
 	return errors.Join(errs...)
 }
 
 // Close closes all handles. Further I/O returns ErrClosed.
 func (s *Storage) Close() error {
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -221,9 +333,12 @@ func (s *Storage) Close() error {
 
 func (s *Storage) closeHandles() error {
 	var errs []error
-	for i, h := range s.handles {
-		if err := h.Close(); err != nil {
-			errs = append(errs, err)
+	for i, fh := range s.handles {
+		if fh.f != nil {
+			if err := fh.f.Close(); err != nil {
+				errs = append(errs, err)
+			}
+			fh.f = nil
 		}
 		delete(s.handles, i)
 	}
@@ -239,10 +354,12 @@ func (s *Storage) DeleteFiles() error {
 	if s.readOnly {
 		return ErrReadOnly
 	}
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.closeHandles() // Windows can't delete open files
 	s.closed = true
+	s.mu.Unlock()
 
 	var errs []error
 	dirs := map[string]bool{}

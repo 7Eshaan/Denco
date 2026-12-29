@@ -157,7 +157,38 @@ func (t *table) room(id ID) bool {
 
 // closest returns up to n nodes closest to target, skipping bad ones.
 func (t *table) closest(target ID, n int) []NodeInfo {
+	if n <= 0 {
+		return nil
+	}
 	t.mu.Lock()
+	// For small n (the common K=8 lookup), keep a sorted top-n slice in one
+	// pass instead of copying and sorting the whole routing table.
+	if n <= 16 {
+		out := make([]NodeInfo, 0, min(n, len(t.byAddr)))
+		for _, nd := range t.byAddr {
+			if nd.bad() {
+				continue
+			}
+			ni := nd.NodeInfo
+			if len(out) == n && !closer(target, ni.ID, out[n-1].ID) {
+				continue
+			}
+			// Find insertion point in sorted out.
+			pos := len(out)
+			if pos == n {
+				pos = n - 1
+			} else {
+				out = append(out, NodeInfo{})
+			}
+			for pos > 0 && closer(target, ni.ID, out[pos-1].ID) {
+				out[pos] = out[pos-1]
+				pos--
+			}
+			out[pos] = ni
+		}
+		t.mu.Unlock()
+		return out
+	}
 	all := make([]NodeInfo, 0, len(t.byAddr))
 	for _, nd := range t.byAddr {
 		if !nd.bad() {

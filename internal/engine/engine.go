@@ -144,6 +144,12 @@ type entry struct {
 	state resume.State       // last persisted state (while running: as of start)
 	have  *bitfield.Bitfield // pieces believed good while not running
 
+	// Cached per-file skip flags and wanted-pieces bitfield (recomputed lazily
+	// whenever state.Skip or mi changes).
+	skipCached bool
+	skipCache  []bool
+	wantCache  *bitfield.Bitfield
+
 	// The user's per-torrent choices; the entry owns them and every save
 	// records them (flagsTo).
 	paused        bool
@@ -577,20 +583,44 @@ func (t *entry) completeLocked() bool {
 	return t.mi != nil && t.have.Covers(t.wantLocked())
 }
 
+func (t *entry) ensureSkipCacheLocked() {
+	if t.skipCached {
+		return
+	}
+	t.skipCached = true
+	if t.mi == nil || len(t.state.Skip) == 0 {
+		t.skipCache = nil
+		t.wantCache = nil
+		return
+	}
+	t.skipCache = pieces.SkipSet(t.state.Skip, len(t.mi.Info.Files))
+	t.wantCache = pieces.Wanted(&t.mi.Info, t.skipCache)
+}
+
+func (t *entry) invalidateSkipCacheLocked() {
+	t.skipCached = false
+	t.skipCache = nil
+	t.wantCache = nil
+}
+
 // skipLocked is the per-file skip flags (nil = every file wanted).
+// Callers must treat the returned slice as read-only.
 func (t *entry) skipLocked() []bool {
-	if t.mi == nil {
+	if t.mi == nil || len(t.state.Skip) == 0 {
 		return nil
 	}
-	return pieces.SkipSet(t.state.Skip, len(t.mi.Info.Files))
+	t.ensureSkipCacheLocked()
+	return t.skipCache
 }
 
 // wantLocked is the set of pieces of the wanted files (nil = all).
+// Callers must treat the returned bitfield as read-only.
 func (t *entry) wantLocked() *bitfield.Bitfield {
-	if t.mi == nil {
+	if t.mi == nil || len(t.state.Skip) == 0 {
 		return nil
 	}
-	return pieces.Wanted(&t.mi.Info, t.skipLocked())
+	t.ensureSkipCacheLocked()
+	return t.wantCache
 }
 
 func (e *Engine) startLocked(t *entry) {

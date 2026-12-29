@@ -188,7 +188,12 @@ func (c *Client) do(ctx context.Context, method, path string, body, out any) err
 	if err != nil {
 		return fmt.Errorf("talking to the daemon: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() {
+		// Drain trailing newline left by json.Decoder so http.Transport reuses
+		// the persistent loopback connection across TUI/CLI polls.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+	}()
 	if resp.StatusCode != http.StatusOK {
 		e := &Error{Status: resp.StatusCode}
 		if json.NewDecoder(resp.Body).Decode(e) != nil || e.Message == "" {

@@ -52,12 +52,13 @@ func (s *Session) startUploader(ctx context.Context, p *peerState) {
 					s.cfg.UploadLimiter.WaitN(pctx, int(b.Length)) != nil {
 					return // peer or session gone
 				}
-				data := make([]byte, b.Length)
+				msg, data := peer.NewPooledPiece(b.Index, b.Begin, b.Length)
 				off := int64(b.Index)*s.info.PieceLength + int64(b.Begin)
 				_, err := s.st.ReadAt(data, off)
 				select {
-				case s.events <- uploadRead{p: p, b: b, data: data, err: err}:
+				case s.events <- uploadRead{p: p, b: b, msg: msg, err: err}:
 				case <-ctx.Done():
+					msg.Release()
 					return
 				}
 			case <-p.conn.Done():
@@ -95,7 +96,7 @@ func (s *Session) onRequest(p *peerState, m *peer.Message) {
 	}
 	p.served[b] = true
 	p.upOrder = append(p.upOrder, b)
-	if len(p.upOrder) > 2*maxQueuedUploads {
+	if len(p.upOrder)-p.upHead > 2*maxQueuedUploads {
 		p.compactUpOrder() // many cancelled entries: bound the memory
 	}
 	s.feedUploader(p)
@@ -116,11 +117,16 @@ func (s *Session) feedUploader(p *peerState) {
 	if p.upBusy {
 		return
 	}
-	for len(p.upOrder) > 0 {
-		b := p.upOrder[0]
-		p.upOrder = p.upOrder[1:]
+	for p.upHead < len(p.upOrder) {
+		b := p.upOrder[p.upHead]
+		p.upHead++
 		if !p.served[b] {
 			continue // cancelled, or a duplicate entry already answered
+		}
+		if p.upHead >= 256 && p.upHead*2 >= len(p.upOrder) {
+			n := copy(p.upOrder, p.upOrder[p.upHead:])
+			p.upOrder = p.upOrder[:n]
+			p.upHead = 0
 		}
 		select {
 		case p.uploadQ <- b:
@@ -130,46 +136,54 @@ func (s *Session) feedUploader(p *peerState) {
 		}
 		return
 	}
-	p.upOrder = nil // let the emptied backing array go
+	p.upOrder = p.upOrder[:0]
+	p.upHead = 0
 }
 
 // compactUpOrder drops cancelled and duplicate entries, keeping the order.
 func (p *peerState) compactUpOrder() {
 	seen := make(map[peer.Block]bool, len(p.served))
 	kept := make([]peer.Block, 0, len(p.served))
-	for _, b := range p.upOrder {
+	for _, b := range p.upOrder[p.upHead:] {
 		if p.served[b] && !seen[b] {
 			seen[b] = true
 			kept = append(kept, b)
 		}
 	}
 	p.upOrder = kept
+	p.upHead = 0
 }
 
 func (s *Session) onUploadRead(e uploadRead) {
 	p := e.p
 	if s.peers[p.addr] != p {
+		e.msg.Release()
 		return // peer gone
 	}
 	p.upBusy = false
 	if p.served[e.b] { // else cancelled, or the peer was choked meanwhile
 		delete(p.served, e.b)
 		if e.err != nil {
+			e.msg.Release()
 			s.log.Warn("reading block for upload failed", "piece", e.b.Index, "err", e.err)
 			s.drop(p, "local read error")
 			return
 		}
+		// Read block byte length before handing msg ownership to writeLoop.
+		n := int64(len(e.msg.Payload) - 8)
 		// The uploader waited for room before reading, so this only fails
 		// if the connection is closing.
-		if !p.conn.TrySend(peer.Piece(e.b.Index, e.b.Begin, e.data)) {
+		if !p.conn.TrySend(e.msg) {
+			e.msg.Release()
 			p.conn.Close()
 			return
 		}
-		n := int64(len(e.data))
 		p.uploaded += n
 		p.upRate.add(n)
 		s.upRate.add(n)
 		s.uploaded.Add(n)
+	} else {
+		e.msg.Release()
 	}
 	s.feedUploader(p)
 }
@@ -193,7 +207,8 @@ func (s *Session) setChoke(p *peerState, choke bool) {
 	p.amChoking = choke
 	if choke {
 		clear(p.served)
-		p.upOrder = nil
+		p.upOrder = p.upOrder[:0]
+		p.upHead = 0
 		s.sendTo(p, peer.Choke())
 	} else {
 		s.sendTo(p, peer.Unchoke())

@@ -160,6 +160,49 @@ func TestConcurrentWrites(t *testing.T) {
 	}
 }
 
+func TestConcurrentReadWriteSyncEviction(t *testing.T) {
+	// Small MaxOpenFiles forces eviction while concurrent ReadAt/WriteAt/Sync
+	// calls are in flight on overlapping and distinct files.
+	s := openLayout(t, t.TempDir(), Options{MaxOpenFiles: 2},
+		"f0", 4096, "f1", 4096, "f2", 4096, "f3", 4096, "f4", 4096, "f5", 4096)
+	initData := bytes.Repeat([]byte{0x55}, 6*4096)
+	if _, err := s.WriteAt(initData, 0); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 12; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			buf := make([]byte, 1024)
+			for i := 0; i < 40; i++ {
+				off := int64(((g*7 + i) % 24) * 1024)
+				switch (g + i) % 3 {
+				case 0:
+					if _, err := s.ReadAt(buf, off); err != nil {
+						t.Error(err)
+						return
+					}
+				case 1:
+					if _, err := s.WriteAt(bytes.Repeat([]byte{byte(g)}, 1024), off); err != nil {
+						t.Error(err)
+						return
+					}
+				case 2:
+					if err := s.Sync(); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestClose(t *testing.T) {
 	s := openLayout(t, t.TempDir(), Options{}, "a", 4)
 	s.WriteAt([]byte("x"), 0)

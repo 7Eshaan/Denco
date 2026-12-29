@@ -75,29 +75,47 @@ func Parse(data []byte) (*MetaInfo, error) {
 		return nil, err
 	}
 
-	// The whole file already decoded once inside DictSpans' validation, so
-	// this can only fail on a bug; still handle it rather than panic.
-	v, err := bencode.Decode(data)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalid, err)
-	}
-	root := v.(map[string]any)
-
 	mi := &MetaInfo{
 		InfoHash:  sha1.Sum(infoBytes),
 		InfoBytes: append([]byte(nil), infoBytes...),
 		Info:      *info,
 		Raw:       append([]byte(nil), data...),
 	}
-	mi.Announce, _ = bencode.GetString(root, "announce")
-	mi.Comment, _ = bencode.GetString(root, "comment")
-	mi.CreatedBy, _ = bencode.GetString(root, "created by")
-	if ts, ok := bencode.GetInt(root, "creation date"); ok && ts > 0 {
-		mi.CreationDate = time.Unix(ts, 0).UTC()
+	mi.Announce = decodeSpanString(spans["announce"])
+	mi.Comment = decodeSpanString(spans["comment"])
+	mi.CreatedBy = decodeSpanString(spans["created by"])
+	if raw := spans["creation date"]; len(raw) > 0 {
+		if v, err := bencode.Decode(raw); err == nil {
+			if ts, ok := v.(int64); ok && ts > 0 {
+				mi.CreationDate = time.Unix(ts, 0).UTC()
+			}
+		}
 	}
-	mi.AnnounceList = parseAnnounceList(root)
-	mi.URLList = parseURLList(root)
+	if raw := spans["announce-list"]; len(raw) > 0 {
+		if v, err := bencode.Decode(raw); err == nil {
+			if tiers, ok := v.([]any); ok {
+				mi.AnnounceList = parseAnnounceTiers(tiers)
+			}
+		}
+	}
+	if raw := spans["url-list"]; len(raw) > 0 {
+		if v, err := bencode.Decode(raw); err == nil {
+			mi.URLList = parseURLListVal(v)
+		}
+	}
 	return mi, nil
+}
+
+func decodeSpanString(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	v, err := bencode.Decode(raw)
+	if err != nil {
+		return ""
+	}
+	s, _ := v.(string)
+	return s
 }
 
 // Trackers returns all tracker URLs (announce-list tiers first, then
@@ -120,8 +138,7 @@ func (m *MetaInfo) Trackers() []string {
 	return out
 }
 
-func parseAnnounceList(root map[string]any) [][]string {
-	tiers, _ := bencode.GetList(root, "announce-list")
+func parseAnnounceTiers(tiers []any) [][]string {
 	var out [][]string
 	for _, t := range tiers {
 		list, ok := t.([]any)
@@ -142,8 +159,8 @@ func parseAnnounceList(root map[string]any) [][]string {
 }
 
 // url-list may be a single string or a list of strings.
-func parseURLList(root map[string]any) []string {
-	switch v := root["url-list"].(type) {
+func parseURLListVal(val any) []string {
+	switch v := val.(type) {
 	case string:
 		if v != "" {
 			return []string{v}

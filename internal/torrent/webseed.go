@@ -1,6 +1,7 @@
 package torrent
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"net/netip"
@@ -121,7 +122,7 @@ func (s *Session) runWebSeeds(ctx context.Context, now time.Time) {
 // the loop (helper goroutine: touches only ws.url).
 func (s *Session) fetchWebSeed(ctx context.Context, ws *webSeed, blocks []peer.Block) {
 	offset := func(b peer.Block) int64 { return int64(b.Index)*s.info.PieceLength + int64(b.Begin) }
-	slices.SortFunc(blocks, func(a, b peer.Block) int { return int(offset(a) - offset(b)) })
+	slices.SortFunc(blocks, func(a, b peer.Block) int { return cmp.Compare(offset(a), offset(b)) })
 	wait := func(ctx context.Context, n int) error {
 		if err := s.cfg.TorrentDownLimiter.WaitN(ctx, n); err != nil {
 			return err

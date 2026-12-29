@@ -52,13 +52,14 @@ type Socket struct {
 	pc  PacketConn
 	cfg Config
 
-	mu      sync.Mutex
-	conns   map[connKey]*Conn
-	closed  bool
-	accept  chan *Conn
-	done    chan struct{}
-	wg      sync.WaitGroup
-	started time.Time // for packet timestamps
+	mu       sync.Mutex
+	conns    map[connKey]*Conn
+	closed   bool
+	accept   chan *Conn
+	wakeTick chan struct{} // wakes tickLoop when the first conn arrives
+	done     chan struct{}
+	wg       sync.WaitGroup
+	started  time.Time // for packet timestamps
 
 	// dropOut, if set (tests), drops an outgoing datagram when it returns true.
 	dropOut func(b []byte) bool
@@ -83,7 +84,7 @@ func NewSocket(pc PacketConn, cfg Config) *Socket {
 		cfg.SendBuffer = 1 << 20
 	}
 	s := &Socket{pc: pc, cfg: cfg, conns: map[connKey]*Conn{}, accept: make(chan *Conn, acceptQueue),
-		done: make(chan struct{}), started: time.Now()}
+		wakeTick: make(chan struct{}, 1), done: make(chan struct{}), started: time.Now()}
 	s.wg.Add(2)
 	go func() { defer s.wg.Done(); s.readLoop() }()
 	go func() { defer s.wg.Done(); s.tickLoop() }()
@@ -155,6 +156,7 @@ func (s *Socket) Dial(ctx context.Context, addr netip.AddrPort) (*Conn, error) {
 	}
 	c := newConn(s, addr, id, id+1, true)
 	s.conns[connKey{addr, id}] = c
+	s.notifyTick()
 	s.mu.Unlock()
 
 	c.mu.Lock()
@@ -269,6 +271,7 @@ func (s *Socket) onSyn(h header, from netip.AddrPort) {
 	c.peerWnd = int(h.wnd)
 	c.lastTsDiff = s.now() - h.ts
 	s.conns[key] = c
+	s.notifyTick()
 	s.accept <- c // room checked above, under mu
 	s.mu.Unlock()
 	c.mu.Lock()
@@ -276,13 +279,38 @@ func (s *Socket) onSyn(h header, from netip.AddrPort) {
 	c.mu.Unlock()
 }
 
+func (s *Socket) notifyTick() {
+	if s.wakeTick != nil {
+		select {
+		case s.wakeTick <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // tickLoop drives timers: retransmissions, delayed acks, keep-alives,
-// lingering closes.
+// lingering closes. Sleeps without waking when there are no active conns.
 func (s *Socket) tickLoop() {
 	t := time.NewTicker(tick)
 	defer t.Stop()
 	var conns []*Conn
 	for {
+		s.mu.Lock()
+		conns = conns[:0]
+		for _, c := range s.conns {
+			conns = append(conns, c)
+		}
+		s.mu.Unlock()
+		if len(conns) == 0 {
+			t.Stop()
+			select {
+			case <-s.done:
+				return
+			case <-s.wakeTick:
+				t.Reset(tick)
+				continue
+			}
+		}
 		select {
 		case <-s.done:
 			return

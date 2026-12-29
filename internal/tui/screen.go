@@ -33,26 +33,30 @@ func (s *screen) invalidate() { s.prev = nil }
 // draw shows lines (one per row, each already fitted to the width).
 func (s *screen) draw(lines []string) error {
 	s.buf.Reset()
+	s.buf.WriteString(syncStart)
+	changed := false
 	full := s.prev == nil
 	if full {
 		s.buf.WriteString(clearScreen)
+		changed = true
 	}
+	var numBuf [16]byte
 	for i, l := range lines {
 		if !full && i < len(s.prev) && s.prev[i] == l {
 			continue
 		}
+		changed = true
 		s.buf.WriteString("\x1b[")
-		s.buf.WriteString(strconv.Itoa(i + 1))
+		s.buf.Write(strconv.AppendInt(numBuf[:0], int64(i+1), 10))
 		s.buf.WriteString(";1H")
 		s.buf.WriteString(l)
 		s.buf.WriteString("\x1b[0m\x1b[K") // reset style, clear what's left of the row
 	}
 	s.prev = append(s.prev[:0], lines...)
-	if s.buf.Len() == 0 {
+	if !changed {
 		return nil // nothing changed: no write at all
 	}
-	out := append([]byte(syncStart), s.buf.Bytes()...)
-	out = append(out, syncEnd...)
-	_, err := s.w.Write(out)
+	s.buf.WriteString(syncEnd)
+	_, err := s.w.Write(s.buf.Bytes())
 	return err
 }
